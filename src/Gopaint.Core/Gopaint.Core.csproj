@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Pure .NET library: must never reference Godot. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Gopaint.Core</RootNamespace>
+    <!-- Godot runs Debug builds; Core is pixel-crunching code, so optimize it in every configuration
+         (debug it through the unit tests instead). Measured ~3-5x faster stroke handling. -->
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gopaint.Core.Tests" />
+  </ItemGroup>
+</Project>

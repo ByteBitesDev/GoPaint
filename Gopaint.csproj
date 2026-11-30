@@ -1,0 +1,17 @@
+<Project Sdk="Godot.NET.Sdk/4.7.1">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Gopaint</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Core library and tests are separate projects; keep their sources out of the Godot assembly. -->
+    <Compile Remove="src/**;tests/**" />
+    <None Remove="src/**;tests/**" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="src/Gopaint.Core/Gopaint.Core.csproj" />
+  </ItemGroup>
+</Project>
