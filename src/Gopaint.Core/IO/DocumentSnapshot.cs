@@ -38,6 +38,41 @@ public sealed class DocumentSnapshot
         Layers = doc.Layers.Select(CaptureLayer).ToArray(),
     };
 
+    /// <summary>
+    /// A separate document with the captured state, sharing the snapshot's frozen tiles (O(tiles), no pixel copies):
+    /// render it on a worker thread (export) while the original keeps being edited. Same ids as the original.
+    /// </summary>
+    public Document ToDocument()
+    {
+        var doc = new Document(Width, Height, Fps, FrameCount) { NextLayerIdValue = NextLayerId, NextCelIdValue = NextCelId };
+        foreach (var l in Layers) Restore(doc, null, l);
+        return doc;
+    }
+
+    private static void Restore(Document doc, GroupLayer? parent, LayerSnap snap)
+    {
+        Layer layer;
+        if (snap.Children is { } children)
+        {
+            var group = new GroupLayer(new LayerId(snap.Id), snap.Properties.Name);
+            group.Apply(snap.Properties);
+            doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, group);
+            foreach (var c in children) Restore(doc, group, c);
+            return;
+        }
+        var raster = new RasterLayer(new LayerId(snap.Id), snap.Properties.Name);
+        raster.Apply(snap.Properties);
+        foreach (var cel in snap.Cels)
+        {
+            var grid = new SparseTileGrid();
+            foreach (var (coord, tile) in cel.Tiles) grid.SetTile(coord, tile);
+            raster.Track.AddCel(new RasterCel(new CelId(cel.Id), grid));
+        }
+        foreach (var (frame, celId) in snap.Keys) raster.Track.SetKey(frame, celId);
+        layer = raster;
+        doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, layer);
+    }
+
     private static LayerSnap CaptureLayer(Layer layer) => layer switch
     {
         RasterLayer r => new LayerSnap(r.Id.Value, "raster", r.Properties,

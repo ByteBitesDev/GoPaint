@@ -44,6 +44,8 @@ public static class Shortcuts
     public static readonly StringName LayerMoveDown = "gp_layer_move_down";
     public static readonly StringName LayerMergeDown = "gp_merge_down";
     public static readonly StringName LayerMergeSelected = "gp_merge_selected";
+    public static readonly StringName FileExport = "gp_file_export";
+    public static readonly StringName FileExportImage = "gp_file_export_image";
     public static readonly StringName LayerNewGroup = "gp_layer_new_group";
     public static readonly StringName LayerGroup = "gp_layer_group";
     public static readonly StringName LayerUngroup = "gp_layer_ungroup";
@@ -75,6 +77,8 @@ public static class Shortcuts
         [FileSaveAs] = new[] { Key(Godot.Key.S, ctrl: true, shift: true) },
         [FileImport] = new[] { Key(Godot.Key.I, ctrl: true, shift: true) },
         [FileQuit] = new[] { Key(Godot.Key.Q, ctrl: true) },
+        [FileExport] = new[] { Key(Godot.Key.E, ctrl: true, shift: true) },
+        [FileExportImage] = new InputEvent[0],
         [Undo] = new[] { Key(Godot.Key.Z, ctrl: true) },
         [Redo] = new[] { Key(Godot.Key.Z, ctrl: true, shift: true), Key(Godot.Key.Y, ctrl: true) },
         [ToolBrush] = new[] { Key(Godot.Key.B) },

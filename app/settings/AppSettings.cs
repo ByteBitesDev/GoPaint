@@ -37,6 +37,17 @@ public sealed class LayoutData
     public Dictionary<string, int> Splits { get; set; } = new();
 }
 
+/// <summary>Remembered export choices; see <see cref="Gopaint.App.Files.ExportDialog"/>.</summary>
+public sealed class ExportPrefs
+{
+    public string Format { get; set; } = "Gif";
+    public float Scale { get; set; } = 1f;
+    public bool Transparent { get; set; }
+    /// <summary>Background colour as RRGGBB.</summary>
+    public string Background { get; set; } = "FFFFFF";
+    public string? Folder { get; set; }
+}
+
 /// <summary>
 /// Per-user app settings in <c>user://settings.json</c>: dock layout and shortcut overrides (only actions that
 /// differ from <see cref="Shortcuts"/>' defaults). Versioned; an unreadable or newer file is ignored, never fatal.
@@ -52,6 +63,10 @@ public sealed class AppSettings
     public LayoutData? Layout { get; set; }
     /// <summary>Recently opened or saved <c>.gopaint</c> files, newest first.</summary>
     public List<string> RecentFiles { get; set; } = new();
+    /// <summary>The last export's choices (null until something was exported).</summary>
+    public ExportPrefs? Export { get; set; }
+    /// <summary>ffmpeg chosen with "Locate ffmpeg…" (null: look on PATH).</summary>
+    public string? FfmpegPath { get; set; }
 
     public static bool Ephemeral { get; set; }
 

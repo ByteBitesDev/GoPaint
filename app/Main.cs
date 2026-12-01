@@ -23,6 +23,7 @@ public partial class Main : Control
     private Label _status = null!;
     private ShortcutsDialog _shortcuts = null!;
     private FileController _files = null!;
+    private ExportController _exports = null!;
     private AppState _app = null!;
     private Vector2 _cursorDoc;
 
@@ -41,6 +42,9 @@ public partial class Main : Control
         _files = new FileController { Name = "Files" };
         AddChild(_files);
         _files.Changed += UpdateStatus;
+        _exports = new ExportController { Name = "Exports", DocumentName = () => _files.DisplayName };
+        AddChild(_exports);
+        _exports.Changed += UpdateStatus;
         MainMenu.RecentFiles = _files.ExistingRecentFiles;
         MainMenu.OpenRecent = _files.OpenRecent;
         GetTree().AutoAcceptQuit = false; // closing the window asks about unsaved changes first
@@ -100,6 +104,8 @@ public partial class Main : Control
         Add(Shortcuts.FileSave, "Save", "File", () => _ = _files.Save(), () => Idle() && a.Document is not null, group: "save");
         Add(Shortcuts.FileSaveAs, "Save As…", "File", () => _ = _files.SaveAs(), () => Idle() && a.Document is not null, group: "save");
         Add(Shortcuts.FileImport, "Import image as layer…", "File", () => _files.ImportImage(), () => Idle() && a.Document is not null, group: "import");
+        Add(Shortcuts.FileExport, "Export animation…", "File", () => _exports.ExportAnimation(), () => Idle() && !_exports.IsBusy && a.Document is not null, group: "export");
+        Add(Shortcuts.FileExportImage, "Export image…", "File", () => _exports.ExportImage(), () => Idle() && !_exports.IsBusy && a.Document is not null, group: "export");
         Add(Shortcuts.FileQuit, "Quit", "File", () => _files.RequestQuit(() => _shell.SaveLayoutNow()), () => true, group: "quit");
 
         Add(Shortcuts.Undo, "Undo", "Edit", () => a.Undo(), () => Doc() && a.History.CanUndo, echo: true, group: "history");
@@ -165,6 +171,7 @@ public partial class Main : Control
         string undo = _app.History.NextUndoName is { } n ? $"undo: {n} ({_app.History.UndoCount})" : "nothing to undo";
         string layers = _app.SelectedLayers.Count > 1 ? $"{_app.SelectedLayers.Count} layers selected (active: {_app.ActiveLayer?.Name})" : $"layer {_app.ActiveLayer?.Name ?? "—"}";
         _status.Text = (_files?.BusyText is { } busy ? $" {busy}   |  " : "") +
+            (_exports?.BusyText is { } exporting ? $" {exporting}   |  " : "") +
             $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · {layers} · " +
             $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")} · {undo}   |   " +
             $"{size} · {_canvas.Zoom * 100f:0.#}% · {Mathf.RadToDeg(_canvas.RotationRadians):0.#}° · " +
@@ -202,6 +209,14 @@ public partial class Main : Control
         foreach (var arg in args)
             if (arg.StartsWith("--demo-save=")) await DemoSave(arg["--demo-save=".Length..]);
         if (Array.IndexOf(args, "--demo-recovery") >= 0) await DemoRecovery();
+        foreach (var arg in args)
+            if (arg.StartsWith("--demo-export=")) await DemoExport(arg["--demo-export=".Length..]);
+        foreach (var arg in args)
+            if (arg == "--demo-export-dialog" || arg.StartsWith("--demo-export-dialog=")) // left open for the screenshot
+            {
+                _exports.ExportAnimation();
+                if (arg.EndsWith("=mp4")) _exports.Dialog.SelectFormat(Gopaint.Core.Export.ExportFormat.Mp4);
+            }
         if (Array.IndexOf(args, "--demo-new") >= 0) await DemoNew();
         if (Array.IndexOf(args, "--perf") >= 0) await RunPerfStrokes();
         if (Array.IndexOf(args, "--undo") >= 0) _app.Undo();
@@ -459,6 +474,47 @@ public partial class Main : Control
         GD.Print($"groups: {Tree(doc.Layers)} · band parent {band.Parent?.Name ?? "top"}, clipped {band.ClipToBelow} · " +
                  $"band outside group pixels hidden {clippedOut}, inside shown {yellowIn} · dragged layer in group {ReferenceEquals(loose.Parent, group)} · " +
                  $"undo: {_app.History.NextUndoName}");
+    }
+
+    /// <summary>
+    /// Exports the open document through the real export path (frozen snapshot, worker thread), skipping the
+    /// dialogs: a PNG sequence, the current frame as PNG at 50%, a GIF, and an MP4 when ffmpeg is found. The PNGs are
+    /// read back with Godot's loader and compared with the renderer.
+    /// </summary>
+    private async Task DemoExport(string dir)
+    {
+        System.IO.Directory.CreateDirectory(dir);
+        var doc = _app.Document!;
+        int last = doc.FrameCount - 1;
+        var seq = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.PngSequence, 0, last),
+            System.IO.Path.Combine(dir, "anim.png"), showErrors: false);
+        bool identical = seq is not null;
+        var renderer = new Gopaint.Core.Export.FrameRenderer(doc, new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.PngSequence, 0, last));
+        for (int f = 0; seq is not null && f <= last; f++)
+        {
+            var expected = renderer.Render(f, out _);
+            var image = Image.LoadFromFile(seq[f]);
+            image.Convert(Image.Format.Rgba8);
+            var bytes = image.GetData();
+            for (int i = 0; i < expected.Length && identical; i++)
+                identical = BitConverter.ToUInt32(bytes, i * 4) == expected[i];
+        }
+        var still = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Png, _app.CurrentFrame, _app.CurrentFrame, Scale: 0.5f),
+            System.IO.Path.Combine(dir, "still.png"), showErrors: false);
+        var stillImage = still is null ? null : Image.LoadFromFile(still[0]);
+        var gif = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Gif, 0, last),
+            System.IO.Path.Combine(dir, "anim.gif"), showErrors: false);
+        long gifBytes = gif is null ? 0 : new System.IO.FileInfo(gif[0]).Length;
+        string mp4;
+        if (FfmpegRunner.Find(_app.Settings.FfmpegPath) is null) mp4 = "mp4 skipped: ffmpeg not found";
+        else
+        {
+            var video = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Mp4, 0, last),
+                System.IO.Path.Combine(dir, "anim.mp4"), showErrors: false);
+            mp4 = video is null ? "mp4 FAILED" : $"mp4 {new System.IO.FileInfo(video[0]).Length / 1024} KiB";
+        }
+        GD.Print($"export: png {seq?.Count ?? 0} frames identical {identical} · frame png {stillImage?.GetWidth()}×{stillImage?.GetHeight()} · " +
+                 $"gif {gifBytes / 1024} KiB · {mp4}");
     }
 
     /// <summary>Multi-select Shapes + Ink (as Ctrl+click would), hide/show them, then merge them with the menu action.</summary>
