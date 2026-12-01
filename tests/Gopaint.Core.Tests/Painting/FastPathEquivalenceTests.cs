@@ -169,6 +169,19 @@ public class FastPathEquivalenceTests
         AssertPreviewMatchesCommit(doc, ink, StrokeMode.Paint, false);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IncrementalPreview_MatchesCommit_WithVideoBelow(bool inkClippedToVideo)
+    {
+        var doc = LayeredDoc(out var ink);
+        var add = AddLayerCommand.NewVideo(doc, null, 2, "Video", Media.MediaTests.SolidClip(2, canvasW: 700, canvasH: 400), 0);
+        new Gopaint.Core.History.CommandHistory().Execute(add); // Paper, Below, Video, Ink, Above
+        add.Layer.Opacity = 0.6f;
+        ink.ClipToBelow = inkClippedToVideo;
+        AssertPreviewMatchesCommit(doc, ink, StrokeMode.Paint, false);
+    }
+
     /// <summary>A fresh <see cref="LayeredDoc"/> with the same layer settings as <paramref name="template"/>.</summary>
     private static Document LayeredDocLike(Document template, out RasterLayer ink)
     {

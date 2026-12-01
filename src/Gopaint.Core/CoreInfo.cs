@@ -7,5 +7,5 @@ public static class CoreInfo
     public const int TileSize = 256;
 
     /// <summary>Version written to .gopaint manifests; bump on any breaking format change.</summary>
-    public const int FileFormatVersion = 1;
+    public const int FileFormatVersion = 2; // 2: video layers + audio (media.bin)
 }

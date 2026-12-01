@@ -184,6 +184,21 @@ public partial class CanvasView : Control
     {
         ShowCurrentExposures();
         RefreshOnion();
+        PrefetchVideo();
+    }
+
+    /// <summary>Decodes the next few footage frames of visible video layers on the thread pool, so playback doesn't wait on JPEG decoding.</summary>
+    private void PrefetchVideo()
+    {
+        if (_document is null) return;
+        foreach (var layer in _document.AllLayers)
+        {
+            if (layer is not VideoLayer { IsVisibleInTree: true } video) continue;
+            var ahead = new List<int>();
+            for (int f = 1; f <= 6; f++)
+                if (video.ClipFrameAt((_app.CurrentFrame + f) % _document.FrameCount) is { } i && !ahead.Contains(i)) ahead.Add(i);
+            video.Clip.Prefetch(ahead);
+        }
     }
 
     private void OnTimelineChanged(TimelineChangedEventArgs e) => ShowCurrentExposures();

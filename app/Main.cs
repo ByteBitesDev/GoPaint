@@ -24,6 +24,8 @@ public partial class Main : Control
     private ShortcutsDialog _shortcuts = null!;
     private FileController _files = null!;
     private ExportController _exports = null!;
+    private Gopaint.App.Media.MediaController _media = null!;
+    private Gopaint.App.Media.AudioPlayback _audio = null!;
     private AppState _app = null!;
     private Vector2 _cursorDoc;
 
@@ -45,6 +47,11 @@ public partial class Main : Control
         _exports = new ExportController { Name = "Exports", DocumentName = () => _files.DisplayName };
         AddChild(_exports);
         _exports.Changed += UpdateStatus;
+        _media = new Gopaint.App.Media.MediaController { Name = "Media" };
+        AddChild(_media);
+        _media.Changed += UpdateStatus;
+        _audio = new Gopaint.App.Media.AudioPlayback { Name = "Audio" };
+        AddChild(_audio);
         MainMenu.RecentFiles = _files.ExistingRecentFiles;
         MainMenu.OpenRecent = _files.OpenRecent;
         GetTree().AutoAcceptQuit = false; // closing the window asks about unsaved changes first
@@ -104,6 +111,10 @@ public partial class Main : Control
         Add(Shortcuts.FileSave, "Save", "File", () => _ = _files.Save(), () => Idle() && a.Document is not null, group: "save");
         Add(Shortcuts.FileSaveAs, "Save As…", "File", () => _ = _files.SaveAs(), () => Idle() && a.Document is not null, group: "save");
         Add(Shortcuts.FileImport, "Import image as layer…", "File", () => _files.ImportImage(), () => Idle() && a.Document is not null, group: "import");
+        Add(Shortcuts.FileImportVideo, "Import video / image sequence…", "File", () => _media.ImportVideo(),
+            () => Idle() && !_media.IsBusy && a.Document is not null, group: "import");
+        Add(Shortcuts.FileImportAudio, "Import audio…", "File", () => _media.ImportAudio(),
+            () => Idle() && !_media.IsBusy && a.Document is not null, group: "import");
         Add(Shortcuts.FileExport, "Export animation…", "File", () => _exports.ExportAnimation(), () => Idle() && !_exports.IsBusy && a.Document is not null, group: "export");
         Add(Shortcuts.FileExportImage, "Export image…", "File", () => _exports.ExportImage(), () => Idle() && !_exports.IsBusy && a.Document is not null, group: "export");
         Add(Shortcuts.FileQuit, "Quit", "File", () => _files.RequestQuit(() => _shell.SaveLayoutNow()), () => true, group: "quit");
@@ -172,6 +183,7 @@ public partial class Main : Control
         string layers = _app.SelectedLayers.Count > 1 ? $"{_app.SelectedLayers.Count} layers selected (active: {_app.ActiveLayer?.Name})" : $"layer {_app.ActiveLayer?.Name ?? "—"}";
         _status.Text = (_files?.BusyText is { } busy ? $" {busy}   |  " : "") +
             (_exports?.BusyText is { } exporting ? $" {exporting}   |  " : "") +
+            (_media?.BusyText is { } importing ? $" {importing}   |  " : "") +
             $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · {layers} · " +
             $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")} · {undo}   |   " +
             $"{size} · {_canvas.Zoom * 100f:0.#}% · {Mathf.RadToDeg(_canvas.RotationRadians):0.#}° · " +
@@ -205,6 +217,8 @@ public partial class Main : Control
         if (Array.IndexOf(args, "--demo-timeline") >= 0) await DrawDemoTimeline();
         if (Array.IndexOf(args, "--perf-play") >= 0) await RunPerfPlayback();
         if (Array.IndexOf(args, "--demo-fill") >= 0) await DemoFill();
+        foreach (var arg in args)
+            if (arg.StartsWith("--demo-media=")) await DemoMedia(arg["--demo-media=".Length..]);
         // File demos last, so they save / recover whatever the demos above made.
         foreach (var arg in args)
             if (arg.StartsWith("--demo-save=")) await DemoSave(arg["--demo-save=".Length..]);
@@ -689,6 +703,101 @@ public partial class Main : Control
         static string Hex(uint c) => $"#{Gopaint.Core.Imaging.Rgba.R(c):X2}{Gopaint.Core.Imaging.Rgba.G(c):X2}{Gopaint.Core.Imaging.Rgba.B(c):X2}";
         GD.Print($"fill: gap leaks without closing: {leaked} · with close gaps 12: leaks {leakedClosed}, inside filled {filled} · " +
                  $"Alt-pick → {Hex(fg)} · pen-button pick → {Hex(pen)} · undo: {_app.History.NextUndoName} ({_app.History.UndoCount})");
+    }
+
+    /// <summary>
+    /// Media import through the real paths, without ffmpeg: writes an 8-image numbered PNG sequence (a different colour
+    /// per image, a white square moving across) and a 1.5 s WAV of beeps into <paramref name="dir"/>; imports the
+    /// sequence above Paper on twos from frame 2 (lengthening the animation), and the sound at frame 3. Checks what the
+    /// canvas shows, the waveform, one undo step per import, a real drag of the video clip on the timeline (it then
+    /// starts on frame 4), and that the sound plays during playback. Ends on frame 6 for the screenshot.
+    /// </summary>
+    private async Task DemoMedia(string dir)
+    {
+        System.IO.Directory.CreateDirectory(dir);
+        const int fw = 320, fh = 180, count = 8;
+        static Color FrameColor(int i) => Color.FromHsv(i / (float)count, 0.55f, 0.85f);
+        for (int i = 0; i < count; i++)
+        {
+            var image = Image.CreateEmpty(fw, fh, false, Image.Format.Rgba8);
+            image.Fill(FrameColor(i));
+            image.FillRect(new Rect2I(20 + i * 30, 70, 40, 40), Colors.White);
+            image.SavePng(System.IO.Path.Combine(dir, $"clip_{i + 1:D4}.png"));
+        }
+        const int rate = 48000;
+        var samples = new float[rate * 3 / 2];
+        for (int s = 0; s < samples.Length; s++)
+            samples[s] = (s / (rate / 4)) % 2 == 0 ? 0.6f * MathF.Sin(MathF.Tau * 440f * s / rate) : 0f; // beep every half second
+        string wavPath = System.IO.Path.Combine(dir, "beep.wav");
+        System.IO.File.WriteAllBytes(wavPath, Gopaint.Core.Media.WavWriter.Write(new Gopaint.Core.Media.Pcm(samples, rate, 1)));
+
+        var doc = _app.Document!;
+        _app.SetActiveLayer(doc.Layers[0]); // Paper: the footage goes right above it
+        _app.SetCurrentFrame(0);
+        int undo0 = _app.History.UndoCount;
+        bool prepared = await _media.PrepareVideoAsync(System.IO.Path.Combine(dir, "clip_0003.png"));
+        bool imported = await _media.ImportPreparedAsync(new Gopaint.App.Media.VideoImportOptions(Step: 2, StartFrame: 1, Extend: true));
+        var video = _app.ActiveLayer as Gopaint.Core.Model.VideoLayer;
+        static bool Near(uint premul, Color c) =>
+            Math.Abs(Gopaint.Core.Imaging.Rgba.R(premul) - c.R8) <= 10 && Math.Abs(Gopaint.Core.Imaging.Rgba.G(premul) - c.G8) <= 10 &&
+            Math.Abs(Gopaint.Core.Imaging.Rgba.B(premul) - c.B8) <= 10;
+        uint Corner(int frame) => Gopaint.Core.Model.FrameCompositor.SamplePixel(doc, frame, 60, 60);
+        bool shows = video is not null && Near(Corner(1), FrameColor(0)) && Near(Corner(2), FrameColor(0)) && Near(Corner(3), FrameColor(1))
+            && !Near(Corner(0), FrameColor(0));
+
+        _app.SetCurrentFrame(2);
+        bool sound = await _media.ImportAudioAsync(wavPath);
+        var clip = doc.AudioClips.LastOrDefault();
+        int steps = _app.History.UndoCount - undo0;
+
+        // Drag the clip bar two frames right on the timeline (a real drag through the grid's input).
+        var timeline = (Gopaint.App.Timeline.TimelinePanel)_shell.Panels["timeline"];
+        var grid = timeline.Grid;
+        int row = _app.LayerRows().IndexOf(video!);
+        timeline.ScrollTo(row, 5);
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        int stepsBeforeDrag = _app.History.UndoCount;
+        await DragMouse(grid.CellGlobalCenter(row, 4), grid.CellGlobalCenter(row, 6));
+        string dragged = $"start {video!.StartFrame + 1}, +{_app.History.UndoCount - stepsBeforeDrag} undo step ('{_app.History.NextUndoName}')";
+
+        _app.SetCurrentFrame(2);
+        _app.StartPlayback();
+        int voices = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            voices = Math.Max(voices, _audio.PlayingCount);
+        }
+        _app.StopPlayback();
+
+        // With ffmpeg: a generated 2 s test video with a tone goes through probe → frames + sound extraction.
+        string videoResult = "video file skipped: ffmpeg not found";
+        if (FfmpegRunner.Find(_app.Settings.FfmpegPath) is { } ffmpeg)
+        {
+            string mp4 = System.IO.Path.Combine(dir, "test.mp4");
+            var gen = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(ffmpeg)
+            {
+                ArgumentList = { "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=2",
+                    "-f", "lavfi", "-i", "sine=frequency=330:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", mp4 },
+                UseShellExecute = false, CreateNoWindow = true,
+            })!;
+            await Task.Run(gen.WaitForExit);
+            _app.SetActiveLayer(doc.Layers[0]);
+            _app.SetCurrentFrame(0);
+            int before = doc.AudioClips.Count;
+            bool ok = gen.ExitCode == 0 && await _media.PrepareVideoAsync(mp4)
+                && await _media.ImportPreparedAsync(new Gopaint.App.Media.VideoImportOptions(Step: 1, StartFrame: 0, Audio: true, Extend: true));
+            var v = _app.ActiveLayer as Gopaint.Core.Model.VideoLayer;
+            var a = doc.AudioClips.Count > before ? doc.AudioClips[^1] : null;
+            videoResult = $"video file: imported {ok} · {v?.Clip.FrameCount} frames {v?.Clip.FrameWidth}×{v?.Clip.FrameHeight} (source {v?.Clip.SourceFps:0.##} fps) · " +
+                          $"sound {a?.DurationSeconds:0.00} s, waveform {a?.Peaks?.Length > 0}";
+        }
+        _app.SetCurrentFrame(5);
+        GD.Print(videoResult);
+        GD.Print($"media: prepared {prepared} imported {imported} · '{video?.Name}' {video?.Clip.FrameCount} frames on {video?.Clip.Step}s, " +
+                 $"{video?.Clip.FrameWidth}×{video?.Clip.FrameHeight} · canvas shows the right footage frames {shows} · " +
+                 $"sound {sound} '{clip?.Name}' at frame {clip?.StartFrame + 1}, {clip?.DurationSeconds:0.00} s, waveform {clip?.Peaks?.Length > 0} · " +
+                 $"length {doc.FrameCount} · {steps} undo steps · drag: {dragged} · voices during playback {voices}");
     }
 
     private async Task Click(Vector2 at)

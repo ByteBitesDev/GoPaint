@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Godot;
 using Gopaint.Core.Export;
 using Gopaint.Core.IO;
+using Gopaint.Core.Media;
 
 namespace Gopaint.App.Files;
 
@@ -157,8 +159,16 @@ public partial class ExportController : Node
                 var copy = snapshot.ToDocument();
                 if (options.Format != ExportFormat.Mp4) return Exporter.Export(copy, options, path, progress, token);
                 var clamped = options.ClampedTo(copy.FrameCount);
-                var frames = Exporter.RenderFrames(copy, clamped, out int w, out int h, token);
-                FfmpegRunner.Encode(ffmpeg!, frames, w, h, fps, clamped.FrameCount, path, progress, token);
+                string? wav = MixSoundtrack(ffmpeg!, copy, clamped, token);
+                try
+                {
+                    var frames = Exporter.RenderFrames(copy, clamped, out int w, out int h, token);
+                    FfmpegRunner.Encode(ffmpeg!, frames, w, h, fps, clamped.FrameCount, path, progress, token, wav);
+                }
+                finally
+                {
+                    if (wav is not null) try { File.Delete(wav); } catch { /* best effort */ }
+                }
                 return new List<string> { path };
             }, token);
             Prefs.Folder = Path.GetDirectoryName(path);
@@ -180,6 +190,21 @@ public partial class ExportController : Node
             GD.PushWarning($"Export failed: {ex}");
             return null;
         }
+    }
+
+    /// <summary>
+    /// Worker thread: the unmuted sounds mixed over the exported range into a temporary WAV (null when there are none).
+    /// WAV decodes in Core; OGG / MP3 through ffmpeg.
+    /// </summary>
+    private static string? MixSoundtrack(string ffmpeg, Gopaint.Core.Model.Document doc, ExportOptions range, CancellationToken token)
+    {
+        var clips = doc.AudioClips.Where(c => !c.Muted && c.Volume > 0).ToList();
+        if (clips.Count == 0) return null;
+        var decoded = clips.Select(c => (c, c.Format == "wav" ? WavReader.Read(c.Data) : Media.FfmpegTools.DecodePcm(ffmpeg, c.Data, token)));
+        var mix = AudioMixer.Mix(decoded, doc.Fps, range.FirstFrame, range.FrameCount);
+        string wav = Path.Combine(Path.GetTempPath(), $"gopaint-mix-{Guid.NewGuid():N}.wav");
+        File.WriteAllBytes(wav, WavWriter.Write(mix));
+        return wav;
     }
 
     private void Finish(string? message)
