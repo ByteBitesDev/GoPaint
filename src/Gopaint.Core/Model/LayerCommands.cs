@@ -74,6 +74,10 @@ public sealed class AddLayerCommand : ICommand
         return new AddLayerCommand(doc, parent, index, layer, "New layer");
     }
 
+    /// <summary>A video layer showing <paramref name="clip"/> from <paramref name="startFrame"/>, at <paramref name="index"/> of <paramref name="parent"/>.</summary>
+    public static AddLayerCommand NewVideo(Document doc, GroupLayer? parent, int index, string name, Media.VideoClip clip, int startFrame) =>
+        new(doc, parent, index, new VideoLayer(doc.NewLayerId(), name, clip, Math.Max(0, startFrame)), "Import video");
+
     /// <summary>A new empty pass-through group at <paramref name="index"/> of <paramref name="parent"/> (null = top level).</summary>
     public static AddLayerCommand NewGroup(Document doc, GroupLayer? parent, int index, string name) =>
         new(doc, parent, index, new GroupLayer(doc.NewLayerId(), name), "New group");
@@ -120,6 +124,12 @@ public sealed class AddLayerCommand : ICommand
                     copy.ChildList.Add(c);
                     c.Parent = copy;
                 }
+                return copy;
+            }
+            case VideoLayer video:
+            {
+                var copy = new VideoLayer(doc.NewLayerId(), name, video.Clip, video.StartFrame); // frames are immutable: shared
+                copy.Apply(video.Properties with { Name = name });
                 return copy;
             }
             default:
@@ -297,5 +307,43 @@ public sealed class SetLayerPropertiesCommand : IMergeableCommand
         Check(a.AlphaLock != b.AlphaLock, "Alpha lock");
         Check(a.ClipToBelow != b.ClipToBelow, b.ClipToBelow ? "Clip to layer below" : "Unclip layer");
         return changed == 1 ? name : "Layer properties";
+    }
+}
+
+/// <summary>
+/// Moves a video layer's clip on the timeline. Consecutive moves of the same layer merge (a drag is one undo step).
+/// </summary>
+public sealed class SetVideoStartCommand : IMergeableCommand
+{
+    private readonly Document _doc;
+    private readonly int _before;
+    private int _after;
+
+    public SetVideoStartCommand(Document doc, VideoLayer layer, int startFrame)
+    {
+        _doc = doc;
+        Layer = layer;
+        _before = layer.StartFrame;
+        _after = Math.Max(0, startFrame);
+    }
+
+    public string Name => "Move video";
+    public long MemoryBytes => 0;
+    public VideoLayer Layer { get; }
+
+    public void Do() => Set(_after);
+    public void Undo() => Set(_before);
+
+    public bool TryMerge(ICommand next)
+    {
+        if (next is not SetVideoStartCommand n || !ReferenceEquals(n.Layer, Layer)) return false;
+        _after = n._after;
+        return true;
+    }
+
+    private void Set(int start)
+    {
+        Layer.StartFrame = start;
+        _doc.RaiseTimelineChanged(Layer);
     }
 }

@@ -79,6 +79,8 @@ public partial class AppState : Node
         Settings.ApplyBindings();
         // Deliver every tablet sample instead of one merged event per frame (blueprint: crisp strokes).
         Input.UseAccumulatedInput = false;
+        // Video layers keep their frames as JPEG; Core decodes them through Godot's loader.
+        Gopaint.Core.Media.VideoClip.Decoder = new Media.GodotImageDecoder();
         // JIT the paint pipeline off the main thread so the first real stroke doesn't hitch.
         System.Threading.Tasks.Task.Run(Gopaint.Core.Painting.Warmup.Run);
     }
@@ -484,6 +486,75 @@ public partial class AppState : Node
         var command = AddLayerCommand.FromImage(doc, parent, index, name, straightPixels, width, height, CurrentFrame);
         Execute(command);
         SetActiveLayer(command.Layer);
+    }
+
+    // ---------------------------------------------------------------- media (video layers, sounds)
+
+    /// <summary>An imported sound, ready to go on the timeline (see <see cref="ImportVideo"/> / <see cref="ImportAudio"/>).</summary>
+    public sealed record ImportedSound(string Name, byte[] Data, string Format, double DurationSeconds, byte[]? Peaks);
+
+    /// <summary>
+    /// Adds footage as a video layer above the active layer, starting at <paramref name="startFrame"/>, with its
+    /// sound (if any) and — when <paramref name="extend"/> — the animation lengthened to fit, as one undo step. The
+    /// video layer becomes active.
+    /// </summary>
+    public void ImportVideo(string name, Gopaint.Core.Media.VideoClip clip, int startFrame, ImportedSound? sound, bool extend)
+    {
+        if (IsStroking || Document is not { } doc) return;
+        StopPlayback();
+        var (parent, index) = InsertionPoint(doc);
+        var macro = new Gopaint.Core.History.MacroCommand("Import video");
+        var add = AddLayerCommand.NewVideo(doc, parent, index, name, clip, startFrame);
+        macro.Apply(add);
+        int end = ((VideoLayer)add.Layer).EndFrame;
+        if (sound is not null)
+        {
+            var audio = AddAudioClipCommand.Create(doc, sound.Name, sound.Data, sound.Format, sound.DurationSeconds, sound.Peaks, startFrame);
+            macro.Apply(audio);
+            end = Math.Max(end, startFrame + audio.Clip.FrameSpan(doc.Fps));
+        }
+        if (extend && end > doc.FrameCount) macro.Apply(new SetTimingCommand(doc, doc.Fps, end));
+        Execute(macro);
+        SetActiveLayer(add.Layer);
+    }
+
+    /// <summary>Adds a sound at <paramref name="startFrame"/> (lengthening the animation to fit when <paramref name="extend"/>), as one undo step.</summary>
+    public Gopaint.Core.Media.AudioClip? ImportAudio(ImportedSound sound, int startFrame, bool extend)
+    {
+        if (IsStroking || Document is not { } doc) return null;
+        StopPlayback();
+        var macro = new Gopaint.Core.History.MacroCommand("Import audio");
+        var add = AddAudioClipCommand.Create(doc, sound.Name, sound.Data, sound.Format, sound.DurationSeconds, sound.Peaks, startFrame);
+        macro.Apply(add);
+        int end = startFrame + add.Clip.FrameSpan(doc.Fps);
+        if (extend && end > doc.FrameCount) macro.Apply(new SetTimingCommand(doc, doc.Fps, end));
+        Execute(macro);
+        return add.Clip;
+    }
+
+    /// <summary>Moves a video layer's clip; pass <paramref name="mergeWithPrevious"/> after the first step of a drag.</summary>
+    public void MoveVideo(VideoLayer layer, int startFrame, bool mergeWithPrevious = false)
+    {
+        if (IsStroking || Document is not { } doc || !doc.Contains(layer)) return;
+        startFrame = Math.Max(0, startFrame);
+        if (startFrame == layer.StartFrame && !mergeWithPrevious) return;
+        Execute(new SetVideoStartCommand(doc, layer, startFrame), mergeWithPrevious);
+    }
+
+    /// <summary>Moves / mutes / changes the volume of a sound; pass <paramref name="mergeWithPrevious"/> after the first step of a drag.</summary>
+    public void SetAudio(Gopaint.Core.Media.AudioClip clip, Func<Gopaint.Core.Media.AudioClipSettings, Gopaint.Core.Media.AudioClipSettings> change,
+        bool mergeWithPrevious = false)
+    {
+        if (IsStroking || Document is not { } doc || !doc.AudioClips.Contains(clip)) return;
+        var after = change(clip.Settings);
+        if (after == clip.Settings && !mergeWithPrevious) return;
+        Execute(new SetAudioClipCommand(doc, clip, after), mergeWithPrevious);
+    }
+
+    public void RemoveAudio(Gopaint.Core.Media.AudioClip clip)
+    {
+        if (IsStroking || Document is not { } doc || !doc.AudioClips.Contains(clip)) return;
+        Execute(new RemoveAudioClipCommand(doc, clip));
     }
 
     /// <summary>Changes several layers' settings as one undo step.</summary>

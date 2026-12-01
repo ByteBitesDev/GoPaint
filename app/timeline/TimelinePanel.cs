@@ -22,6 +22,18 @@ public partial class TimelinePanel : PanelContainer
     private CheckBox _onion = null!;
     private bool _syncing; // set while pushing state into widgets, so their signals don't echo back as commands
 
+    /// <summary>For dev automation.</summary>
+    internal TimelineGrid Grid => _grid;
+
+    /// <summary>Scrolls so that row <paramref name="row"/> (layer rows, then sounds) and <paramref name="frame"/> are in view (dev automation).</summary>
+    internal void ScrollTo(int row, int frame)
+    {
+        _vScroll.Value = Math.Max(0, row * TimelineGrid.RowHeight - _grid.ViewSize.Y / 2);
+        _hScroll.Value = Math.Max(0, frame * TimelineGrid.CellWidth - _grid.ViewSize.X / 2);
+        _grid.ScrollX = (float)_hScroll.Value;
+        _grid.ScrollY = (float)_vScroll.Value;
+    }
+
     public override void _Ready()
     {
         _app = AppState.Instance;

@@ -14,26 +14,60 @@ namespace Gopaint.App.Files;
 /// </summary>
 public static class FfmpegRunner
 {
-    /// <summary>The ffmpeg to use: <paramref name="configured"/> if it exists, else the first <c>ffmpeg(.exe)</c> on PATH.</summary>
+    /// <summary>
+    /// The ffmpeg to use: <paramref name="configured"/> if it exists, else the first <c>ffmpeg(.exe)</c> on PATH. On
+    /// Windows the PATH is also re-read from the registry (user + machine) and winget's install folders are searched,
+    /// so ffmpeg installed while the app (or the shell / editor that started it) was running is found without a restart.
+    /// </summary>
     public static string? Find(string? configured)
     {
         if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
         string exe = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        var paths = new List<string?> { Environment.GetEnvironmentVariable("PATH") };
+        if (OperatingSystem.IsWindows())
         {
-            try
-            {
-                string candidate = Path.Combine(dir.Trim('"'), exe);
-                if (File.Exists(candidate)) return candidate;
-            }
-            catch (ArgumentException) { /* malformed PATH entry */ }
+            paths.Add(Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User));
+            paths.Add(Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine));
         }
+        foreach (var path in paths)
+            foreach (var dir in (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                if (InDir(Environment.ExpandEnvironmentVariables(dir.Trim('"')), exe) is { } found) return found;
+        return OperatingSystem.IsWindows() ? FindWingetInstall(exe) : null;
+    }
+
+    private static string? InDir(string dir, string exe)
+    {
+        try
+        {
+            string candidate = Path.Combine(dir, exe);
+            return File.Exists(candidate) ? candidate : null;
+        }
+        catch (ArgumentException) { return null; } // malformed PATH entry
+    }
+
+    /// <summary>winget's shim folder, then its package folders (e.g. Gyan.FFmpeg_…\ffmpeg-7.1-full_build\bin).</summary>
+    private static string? FindWingetInstall(string exe)
+    {
+        string winget = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WinGet");
+        if (InDir(Path.Combine(winget, "Links"), exe) is { } link) return link;
+        try
+        {
+            string packages = Path.Combine(winget, "Packages");
+            if (!Directory.Exists(packages)) return null;
+            foreach (var package in Directory.EnumerateDirectories(packages, "*FFmpeg*"))
+                foreach (var build in Directory.EnumerateDirectories(package))
+                    if (InDir(Path.Combine(build, "bin"), exe) is { } found) return found;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* not readable: not found */ }
         return null;
     }
 
-    /// <summary>Encodes <paramref name="frames"/> (straight RGBA, <paramref name="width"/> × <paramref name="height"/>, opaque) to <paramref name="path"/>.</summary>
+    /// <summary>
+    /// Encodes <paramref name="frames"/> (straight RGBA, <paramref name="width"/> × <paramref name="height"/>, opaque) to
+    /// <paramref name="path"/>; <paramref name="audioWav"/>, if given, is the soundtrack (AAC, as long as the frames).
+    /// </summary>
     public static void Encode(string ffmpeg, IEnumerable<uint[]> frames, int width, int height, int fps, int frameCount,
-        string path, IProgress<double>? progress, CancellationToken cancel)
+        string path, IProgress<double>? progress, CancellationToken cancel, string? audioWav = null)
     {
         string tmp = path + ".tmp";
         var psi = new ProcessStartInfo(ffmpeg)
@@ -41,15 +75,19 @@ public static class FfmpegRunner
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true,
         };
-        foreach (var a in new[]
-                 {
-                     "-hide_banner", "-loglevel", "error", "-y",
-                     "-f", "rawvideo", "-pix_fmt", "rgba", "-s", $"{width}x{height}", "-r", fps.ToString(), "-i", "-",
-                     "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-movflags", "+faststart",
-                     "-f", "mp4", tmp,
-                 })
-            psi.ArgumentList.Add(a);
+        var args = new List<string>
+        {
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgba", "-s", $"{width}x{height}", "-r", fps.ToString(), "-i", "-",
+        };
+        if (audioWav is not null) args.AddRange(new[] { "-i", audioWav, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-shortest" });
+        args.AddRange(new[]
+        {
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-movflags", "+faststart",
+            "-f", "mp4", tmp,
+        });
+        foreach (var a in args) psi.ArgumentList.Add(a);
 
         var errors = new Queue<string>();
         using var process = new Process { StartInfo = psi };

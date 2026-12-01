@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using Godot;
+using Gopaint.Core.Media;
 using Gopaint.Core.Model;
 
 namespace Gopaint.App.Timeline;
@@ -11,6 +13,11 @@ namespace Gopaint.App.Timeline;
 /// (solid block), its hold (bar), a blank key (×) or nothing. Click or drag in the ruler or a row to scrub; clicking
 /// a row also selects its layer. Scrolling is owned by <see cref="TimelinePanel"/> through <see cref="ScrollX"/> /
 /// <see cref="ScrollY"/>.
+/// <para>
+/// A video layer's row shows its clip as a bar (a tick where each footage frame starts); the document's sounds get
+/// rows of their own under the layers, with their waveform. Dragging a clip or a sound sideways moves it (one undo
+/// step per drag; a click without moving scrubs as usual); right-clicking a sound offers mute, volume and delete.
+/// </para>
 /// </summary>
 public partial class TimelineGrid : Control
 {
@@ -38,7 +45,30 @@ public partial class TimelineGrid : Control
     private static readonly Color Text = new(0.85f, 0.85f, 0.88f);
     private static readonly Color DimText = new(0.55f, 0.55f, 0.6f);
     private static readonly Color GroupRowCells = new(1f, 1f, 1f, 0.03f);
+    private static readonly Color VideoBar = new(0.42f, 0.36f, 0.62f, 0.8f);
+    private static readonly Color VideoBarActive = new(0.55f, 0.47f, 0.82f, 0.9f);
+    private static readonly Color VideoTick = new(0.12f, 0.1f, 0.2f, 0.6f);
+    private static readonly Color AudioRowCells = new(0.3f, 0.75f, 0.6f, 0.06f);
+    private static readonly Color AudioBar = new(0.2f, 0.42f, 0.36f, 0.75f);
+    private static readonly Color Wave = new(0.55f, 0.9f, 0.75f);
+    private static readonly Color MutedWave = new(0.5f, 0.55f, 0.55f);
     private const float Indent = 12f;
+    private const float DragThreshold = 4f;
+
+    /// <summary>A clip being pressed / dragged: a video layer or a sound.</summary>
+    private sealed class ClipDrag
+    {
+        public required object Target;
+        public required int OriginStart;
+        public required float PressX;
+        public bool Moving;
+        public int? Applied; // last start sent to the history (null: none yet, so the next one starts a new undo step)
+    }
+
+    private ClipDrag? _drag;
+    private PopupMenu _audioMenu = null!;
+    private AudioClip? _menuClip;
+    private const int MenuMute = 0, MenuDelete = 9, MenuVolumeBase = 100;
 
     private AppState _app = null!;
     private float _scrollX, _scrollY;
@@ -57,8 +87,8 @@ public partial class TimelineGrid : Control
         {
             var doc = _app?.Document;
             if (doc is null) return Vector2.Zero;
-            int frames = Math.Max(doc.FrameCount, LastKeyFrame(doc) + 1) + TrailingFrames;
-            return new Vector2(frames * CellWidth, _app.LayerRows().Count * RowHeight);
+            int frames = Math.Max(doc.FrameCount, LastUsedFrame(doc) + 1) + TrailingFrames;
+            return new Vector2(frames * CellWidth, (_app.LayerRows().Count + doc.AudioClips.Count) * RowHeight);
         }
     }
 
@@ -71,13 +101,22 @@ public partial class TimelineGrid : Control
         FocusMode = FocusModeEnum.None;
         MouseFilter = MouseFilterEnum.Stop;
         CustomMinimumSize = new Vector2(0, RulerHeight + RowHeight * 3);
+
+        _audioMenu = new PopupMenu();
+        _audioMenu.IdPressed += OnAudioMenu;
+        AddChild(_audioMenu);
     }
 
-    private static int LastKeyFrame(Document doc)
+    /// <summary>The last frame anything is on: a key, the end of a video clip or of a sound.</summary>
+    private static int LastUsedFrame(Document doc)
     {
         int last = 0;
         foreach (var l in doc.AllLayers)
+        {
             if (l is RasterLayer r && r.Track.LastKeyFrame is { } f) last = Math.Max(last, f);
+            else if (l is VideoLayer v) last = Math.Max(last, v.EndFrame - 1);
+        }
+        foreach (var a in doc.AudioClips) last = Math.Max(last, a.StartFrame + a.FrameSpan(doc.Fps) - 1);
         return last;
     }
 
@@ -107,6 +146,15 @@ public partial class TimelineGrid : Control
             if (layer is GroupLayer) DrawRect(new Rect2(NameWidth, y, Size.X - NameWidth, RowHeight), GroupRowCells);
             if (active) DrawRect(new Rect2(NameWidth, y, Size.X - NameWidth, RowHeight), ActiveRowCells);
             if (layer is RasterLayer raster) DrawTrack(raster, doc, y, firstFrame, lastFrame, active, X);
+            else if (layer is VideoLayer video) DrawVideo(video, y, firstFrame, lastFrame, active, X);
+            DrawLine(new Vector2(NameWidth, y + RowHeight - 0.5f), new Vector2(Size.X, y + RowHeight - 0.5f), GridLine);
+        }
+        for (int i = 0; i < doc.AudioClips.Count; i++)
+        {
+            float y = RulerHeight + (rows + i) * RowHeight - _scrollY;
+            if (y + RowHeight < RulerHeight || y > Size.Y) continue;
+            DrawRect(new Rect2(NameWidth, y, Size.X - NameWidth, RowHeight), AudioRowCells);
+            DrawAudio(doc.AudioClips[i], doc, y, X);
             DrawLine(new Vector2(NameWidth, y + RowHeight - 0.5f), new Vector2(Size.X, y + RowHeight - 0.5f), GridLine);
         }
 
@@ -154,8 +202,18 @@ public partial class TimelineGrid : Control
                 DrawColoredPolygon(arrow, color);
                 x += Indent;
             }
-            DrawString(font, new Vector2(x, y + RowHeight - 7), layer.Name, HorizontalAlignment.Left, Math.Max(1, NameWidth - x - 4),
+            string label = layer is VideoLayer ? "▶ " + layer.Name : layer.Name;
+            DrawString(font, new Vector2(x, y + RowHeight - 7), label, HorizontalAlignment.Left, Math.Max(1, NameWidth - x - 4),
                 fontSize + 1, color);
+        }
+        for (int i = 0; i < doc.AudioClips.Count; i++)
+        {
+            float y = RulerHeight + (rows + i) * RowHeight - _scrollY;
+            if (y + RowHeight < RulerHeight || y > Size.Y) continue;
+            var clip = doc.AudioClips[i];
+            string label = "♪ " + clip.Name + (clip.Muted ? "  (muted)" : Math.Abs(clip.Volume - 1f) > 0.001f ? $"  {clip.Volume * 100:0}%" : "");
+            DrawString(font, new Vector2(8, y + RowHeight - 7), label, HorizontalAlignment.Left, NameWidth - 12, fontSize + 1,
+                clip.Muted ? DimText : Text);
         }
         DrawRect(new Rect2(0, 0, NameWidth, RulerHeight), RulerColor); // keep the ruler corner clean when rows scroll
         DrawString(font, new Vector2(8, RulerHeight - 6), $"{doc.Fps} fps", HorizontalAlignment.Left, NameWidth - 12, fontSize, DimText);
@@ -186,6 +244,41 @@ public partial class TimelineGrid : Control
         }
     }
 
+    private void DrawVideo(VideoLayer layer, float y, int firstFrame, int lastFrame, bool active, Func<int, float> X)
+    {
+        int start = layer.StartFrame, stop = layer.EndFrame;
+        if (stop <= firstFrame || start > lastFrame) return;
+        DrawRect(new Rect2(X(start) + 1, y + 4, X(stop) - X(start) - 2, RowHeight - 8), active ? VideoBarActive : VideoBar);
+        int step = layer.Clip.Step;
+        int from = start + step * Math.Max(1, (firstFrame - start) / step);
+        for (int f = from; f < stop && f <= lastFrame; f += step)
+            DrawLine(new Vector2(X(f), y + 6), new Vector2(X(f), y + RowHeight - 6), VideoTick);
+    }
+
+    /// <summary>The sound's span as a bar with its waveform (one line per pixel column, mirrored around the middle).</summary>
+    private void DrawAudio(AudioClip clip, Document doc, float y, Func<int, float> X)
+    {
+        float start = X(clip.StartFrame), end = start + (float)(clip.DurationSeconds * doc.Fps * CellWidth);
+        float x0 = Math.Max(start, NameWidth), x1 = Math.Min(end, Size.X);
+        if (x1 <= x0) return;
+        DrawRect(new Rect2(x0, y + 3, x1 - x0, RowHeight - 6), AudioBar);
+        if (clip.Peaks is not { Length: > 0 } peaks) return;
+        double secondsPerPixel = 1.0 / (doc.Fps * CellWidth);
+        float mid = y + RowHeight / 2f, half = RowHeight / 2f - 4;
+        var lines = new List<Vector2>();
+        for (float x = MathF.Floor(x0); x < x1; x++)
+        {
+            double t0 = (x - start) * secondsPerPixel;
+            int a = (int)(t0 * AudioClip.PeaksPerSecond), b = Math.Max(a + 1, (int)((t0 + secondsPerPixel) * AudioClip.PeaksPerSecond));
+            byte peak = 0;
+            for (int i = Math.Max(0, a); i < Math.Min(b, peaks.Length); i++) peak = Math.Max(peak, peaks[i]);
+            float h = Math.Max(0.5f, peak / 255f * half);
+            lines.Add(new Vector2(x + 0.5f, mid - h));
+            lines.Add(new Vector2(x + 0.5f, mid + h));
+        }
+        if (lines.Count > 0) DrawMultiline(lines.ToArray(), clip.Muted ? MutedWave : Wave);
+    }
+
     // ---------------------------------------------------------------- input
 
     public override void _GuiInput(InputEvent @event)
@@ -193,8 +286,25 @@ public partial class TimelineGrid : Control
         switch (@event)
         {
             case InputEventMouseButton { ButtonIndex: MouseButton.Left } mb:
-                _scrubbing = mb.Pressed;
-                if (mb.Pressed) PickAt(mb.Position, selectLayer: true);
+                if (mb.Pressed && ClipAt(mb.Position) is { } press)
+                {
+                    _drag = press;
+                    if (press.Target is VideoLayer v) _app.SetActiveLayer(v);
+                }
+                else if (!mb.Pressed && _drag is { } done)
+                {
+                    _drag = null;
+                    if (!done.Moving) PickAt(new Vector2(done.PressX, mb.Position.Y), selectLayer: false); // a click: scrub
+                }
+                else
+                {
+                    _scrubbing = mb.Pressed;
+                    if (mb.Pressed) PickAt(mb.Position, selectLayer: true);
+                }
+                AcceptEvent();
+                break;
+            case InputEventMouseButton { ButtonIndex: MouseButton.Right, Pressed: true } rb when AudioRowAt(rb.Position) is { } clip:
+                ShowAudioMenu(clip, rb.Position);
                 AcceptEvent();
                 break;
             case InputEventMouseButton { Pressed: true } wb when wb.ButtonIndex is MouseButton.WheelUp or MouseButton.WheelDown
@@ -207,11 +317,84 @@ public partial class TimelineGrid : Control
                 Scrolled?.Invoke();
                 AcceptEvent();
                 break;
+            case InputEventMouseMotion mm when _drag is { } drag:
+                DragClip(drag, mm.Position.X);
+                AcceptEvent();
+                break;
             case InputEventMouseMotion mm when _scrubbing:
                 PickAt(mm.Position, selectLayer: false);
                 AcceptEvent();
                 break;
         }
+    }
+
+    /// <summary>Screen position of the middle of the cell at row <paramref name="row"/> (layer rows, then sounds), frame <paramref name="frame"/> (dev automation).</summary>
+    internal Vector2 CellGlobalCenter(int row, int frame) =>
+        GetGlobalRect().Position + new Vector2(NameWidth + (frame + 0.5f) * CellWidth - _scrollX, RulerHeight + (row + 0.5f) * RowHeight - _scrollY);
+
+    private int FrameAt(float x) => (int)Math.Floor((Math.Max(x, NameWidth) - NameWidth + _scrollX) / CellWidth);
+
+    /// <summary>The row under <paramref name="y"/>: an index into the layer rows, then the sounds (-1 in the ruler).</summary>
+    private int RowAt(float y) => y < RulerHeight ? -1 : (int)((y - RulerHeight + _scrollY) / RowHeight);
+
+    private AudioClip? AudioRowAt(Vector2 pos)
+    {
+        if (_app.Document is not { } doc) return null;
+        int i = RowAt(pos.Y) - _app.LayerRows().Count;
+        return i >= 0 && i < doc.AudioClips.Count ? doc.AudioClips[i] : null;
+    }
+
+    /// <summary>A press on a video clip's bar or a sound's span starts a (possible) drag.</summary>
+    private ClipDrag? ClipAt(Vector2 pos)
+    {
+        if (_app.Document is not { } doc || pos.X < NameWidth || RowAt(pos.Y) < 0) return null;
+        int frame = FrameAt(pos.X), row = RowAt(pos.Y);
+        var rows = _app.LayerRows();
+        if (row < rows.Count && rows[row] is VideoLayer v && frame >= v.StartFrame && frame < v.EndFrame)
+            return new ClipDrag { Target = v, OriginStart = v.StartFrame, PressX = pos.X };
+        if (AudioRowAt(pos) is { } a && frame >= a.StartFrame && frame < a.StartFrame + a.FrameSpan(doc.Fps))
+            return new ClipDrag { Target = a, OriginStart = a.StartFrame, PressX = pos.X };
+        return null;
+    }
+
+    private void DragClip(ClipDrag drag, float x)
+    {
+        if (!drag.Moving && Math.Abs(x - drag.PressX) < DragThreshold) return;
+        drag.Moving = true;
+        int start = Math.Max(0, drag.OriginStart + (int)MathF.Round((x - drag.PressX) / CellWidth));
+        if (start == (drag.Applied ?? drag.OriginStart)) return;
+        bool merge = drag.Applied is not null;
+        if (drag.Target is VideoLayer v) _app.MoveVideo(v, start, merge);
+        else if (drag.Target is AudioClip a) _app.SetAudio(a, s => s with { StartFrame = start }, merge);
+        drag.Applied = start;
+    }
+
+    private void ShowAudioMenu(AudioClip clip, Vector2 at)
+    {
+        _menuClip = clip;
+        _audioMenu.Clear();
+        _audioMenu.AddCheckItem("Mute", MenuMute);
+        _audioMenu.SetItemChecked(0, clip.Muted);
+        _audioMenu.AddSeparator();
+        foreach (int percent in new[] { 150, 100, 75, 50, 25 })
+        {
+            _audioMenu.AddRadioCheckItem($"Volume {percent}%", MenuVolumeBase + percent);
+            _audioMenu.SetItemChecked(_audioMenu.ItemCount - 1, Math.Abs(clip.Volume * 100 - percent) < 0.5f);
+        }
+        _audioMenu.AddSeparator();
+        _audioMenu.AddItem("Delete sound", MenuDelete);
+        _audioMenu.Position = (Vector2I)(GetScreenTransform() * at);
+        _audioMenu.ResetSize();
+        _audioMenu.Popup();
+    }
+
+    private void OnAudioMenu(long id)
+    {
+        if (_menuClip is not { } clip) return;
+        if (id == MenuMute) _app.SetAudio(clip, s => s with { Muted = !s.Muted });
+        else if (id == MenuDelete) _app.RemoveAudio(clip);
+        else if (id >= MenuVolumeBase) _app.SetAudio(clip, s => s with { Volume = (id - MenuVolumeBase) / 100f });
+        _menuClip = null;
     }
 
     private void PickAt(Vector2 pos, bool selectLayer)
@@ -235,7 +418,7 @@ public partial class TimelineGrid : Control
             }
         }
         if (pos.X < NameWidth && selectLayer) return; // pressing on a name only selects the layer
-        int frame = (int)Math.Floor((Math.Max(pos.X, NameWidth) - NameWidth + _scrollX) / CellWidth);
+        int frame = FrameAt(pos.X);
         _app.StopPlayback();
         _app.SetCurrentFrame(frame);
     }

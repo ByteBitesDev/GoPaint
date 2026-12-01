@@ -25,6 +25,9 @@ public sealed record LayersChangedEventArgs(Layer Layer, LayerChangeKind Kind);
 /// </summary>
 public sealed record TimelineChangedEventArgs(Layer? Layer);
 
+/// <summary>An audio clip was added, removed or retimed / re-mixed.</summary>
+public sealed record AudioChangedEventArgs(Media.AudioClip Clip);
+
 /// <summary>
 /// Root of the model: canvas size, frame rate, and the layer tree (each list bottom first; groups hold their own).
 /// Public members are read-only; edits go through commands or <see cref="DocumentBuilder"/> before
@@ -33,6 +36,8 @@ public sealed record TimelineChangedEventArgs(Layer? Layer);
 public sealed class Document
 {
     private readonly List<Layer> _layers = new();
+    private readonly List<Media.AudioClip> _audio = new();
+    private int _nextAudioId = 1;
     private int _nextCelId = 1;
     private int _nextLayerId = 1;
 
@@ -65,6 +70,12 @@ public sealed class Document
 
     /// <summary>Raised after the layer stack or a layer's properties change (command, undo, redo).</summary>
     public event Action<LayersChangedEventArgs>? LayersChanged;
+
+    /// <summary>Sounds on the timeline, in the order they were added.</summary>
+    public IReadOnlyList<Media.AudioClip> AudioClips => _audio;
+
+    /// <summary>Raised after an audio clip is added, removed or changed (command, undo, redo).</summary>
+    public event Action<AudioChangedEventArgs>? AudioChanged;
 
     /// <summary>Raised after keys, frame rate or length change (command, undo, redo).</summary>
     public event Action<TimelineChangedEventArgs>? TimelineChanged;
@@ -142,6 +153,16 @@ public sealed class Document
         LayersChanged?.Invoke(new LayersChangedEventArgs(layer, kind));
 
     internal void RaiseTimelineChanged(Layer? layer) => TimelineChanged?.Invoke(new TimelineChangedEventArgs(layer));
+
+    internal void RaiseAudioChanged(Media.AudioClip clip) => AudioChanged?.Invoke(new AudioChangedEventArgs(clip));
+
+    internal int NextAudioIdValue { get => _nextAudioId; set => _nextAudioId = value; }
+
+    internal Media.AudioClipId NewAudioId() => new(_nextAudioId++);
+
+    internal void InsertAudio(int index, Media.AudioClip clip) => _audio.Insert(index, clip);
+
+    internal void RemoveAudio(Media.AudioClip clip) => _audio.Remove(clip);
 
     /// <summary>Next ids to hand out — saved in files so ids stay unique after loading.</summary>
     internal int NextCelIdValue { get => _nextCelId; set => _nextCelId = value; }

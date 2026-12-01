@@ -11,12 +11,14 @@ public static class FrameCompositor
     /// <paramref name="dst"/> (premultiplied, overwritten), honouring opacity, blend modes, clipping and groups.
     /// Pixels outside the canvas are left transparent.
     /// When <paramref name="preview"/> is given, its stroke is merged into its cel exactly as committing would.
+    /// <paramref name="skipVideo"/> leaves video layers out (the fill reference: borders come from drawings only).
     /// </summary>
-    public static void CompositeTile(Document doc, int frame, TileCoord coord, Span<uint> dst, StrokePreview? preview = null)
+    public static void CompositeTile(Document doc, int frame, TileCoord coord, Span<uint> dst, StrokePreview? preview = null,
+        bool skipVideo = false)
     {
         if (dst.Length < Tile.PixelCount) throw new ArgumentException("Destination too small.", nameof(dst));
         var scratch = t_scratch ??= new Scratch();
-        var stack = FrameStack.Resolve(doc, frame);
+        var stack = FrameStack.Resolve(doc, frame, skipVideo);
         SparseTileGrid? liveGrid = null;
         uint[]? livePixels = null;
         if (preview is not null)
@@ -48,6 +50,7 @@ public static class FrameCompositor
         void Add(Layer l)
         {
             if (l is RasterLayer r && r.Track.CelAt(frame) is { } cel) tiles.UnionWith(cel.Grid.Coords);
+            else if (l is VideoLayer v && v.ClipFrameAt(frame) is not null) tiles.UnionWith(v.Clip.Placement.CoveredTiles());
             else if (l is GroupLayer g) foreach (var c in g.Children) Add(c);
         }
         Add(layer);

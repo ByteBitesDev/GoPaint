@@ -204,7 +204,7 @@ public partial class LayersPanel : PanelContainer
         }
         long t = Dev.DevStats.Start();
         foreach (var layer in _dirtyThumbs)
-            if (layer is RasterLayer && doc.Contains(layer) && _items.TryGetValue(layer, out var item))
+            if (layer is RasterLayer or VideoLayer && doc.Contains(layer) && _items.TryGetValue(layer, out var item))
                 item.SetIcon(ColName, RenderThumb(doc, layer));
         _dirtyThumbs.Clear();
         Dev.DevStats.Stop("layers.thumbs", t);
@@ -213,7 +213,12 @@ public partial class LayersPanel : PanelContainer
     private ImageTexture RenderThumb(Document doc, Layer layer)
     {
         var (w, h) = Thumbnail.FitSize(doc.Width, doc.Height, ThumbMaxW, ThumbMaxH);
-        var grid = layer is RasterLayer r ? r.Track.CelAt(_app.CurrentFrame)?.Grid : null;
+        var grid = layer switch
+        {
+            RasterLayer r => r.Track.CelAt(_app.CurrentFrame)?.Grid,
+            VideoLayer v when v.ClipFrameAt(_app.CurrentFrame) is { } i => v.Clip.GridAt(i),
+            _ => null,
+        };
         var premul = Thumbnail.Render(grid, doc.Width, doc.Height, w, h);
         var bytes = new byte[w * h * 4];
         for (int i = 0; i < premul.Length; i++)
@@ -326,7 +331,12 @@ public partial class LayersPanel : PanelContainer
                 item.Collapsed = _app.IsCollapsed(group);
                 continue;
             }
-            item.SetTooltipText(ColAlpha, "Alpha lock: paint only where pixels exist  ( / )");
+            if (layer is VideoLayer)
+            {
+                item.SetCellMode(ColAlpha, TreeItem.TreeCellMode.String); // footage isn't painted on
+                item.SetEditable(ColAlpha, false);
+            }
+            else item.SetTooltipText(ColAlpha, "Alpha lock: paint only where pixels exist  ( / )");
             item.SetIconMaxWidth(ColName, ThumbMaxW);
             if (_thumbs.TryGetValue(layer, out var tex)) item.SetIcon(ColName, tex);
             _dirtyThumbs.Add(layer);
@@ -345,6 +355,7 @@ public partial class LayersPanel : PanelContainer
         var text = new StringBuilder();
         if (layer.ClipToBelow) text.Append("↳ ");
         if (layer is GroupLayer) text.Append("▣ ");
+        if (layer is VideoLayer) text.Append("▶ ");
         text.Append(layer.Name);
         var detail = new List<string>();
         var defaultMode = layer is GroupLayer ? BlendMode.PassThrough : BlendMode.Normal;

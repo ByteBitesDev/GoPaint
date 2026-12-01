@@ -129,3 +129,36 @@ public sealed class GroupLayer : Layer
 
     public override LayerProperties Sanitize(LayerProperties p) => base.Sanitize(p) with { AlphaLock = false };
 }
+
+/// <summary>
+/// Footage on the timeline (rotoscoping): an embedded <see cref="Media.VideoClip"/> starting at
+/// <see cref="StartFrame"/>. Composited and exported like any layer, but never painted on; fill borders ignore it.
+/// </summary>
+public sealed class VideoLayer : Layer
+{
+    internal VideoLayer(LayerId id, string name, Media.VideoClip clip, int startFrame) : base(id, name)
+    {
+        Clip = clip;
+        StartFrame = startFrame;
+    }
+
+    public Media.VideoClip Clip { get; }
+    public int StartFrame { get; internal set; }
+    /// <summary>First document frame after the clip.</summary>
+    public int EndFrame => StartFrame + Clip.Span;
+
+    /// <summary>The clip frame shown at document frame <paramref name="frame"/>, or null outside the clip.</summary>
+    public int? ClipFrameAt(int frame)
+    {
+        int relative = frame - StartFrame;
+        if (relative < 0) return null;
+        int index = relative / Clip.Step;
+        return index < Clip.FrameCount ? index : null;
+    }
+
+    public override LayerProperties Sanitize(LayerProperties p) => base.Sanitize(p) with
+    {
+        AlphaLock = false,
+        BlendMode = p.BlendMode == BlendMode.PassThrough ? BlendMode.Normal : p.BlendMode,
+    };
+}

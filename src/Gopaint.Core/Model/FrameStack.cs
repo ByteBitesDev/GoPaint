@@ -5,7 +5,7 @@ namespace Gopaint.Core.Model;
 /// <summary>
 /// One layer of a frame as the compositor sees it.
 /// <list type="bullet">
-/// <item>Raster: <see cref="Grid"/> is the exposed cel's grid, or null when the layer (or a group it is in) is
+/// <item>Raster / video: <see cref="Grid"/> is the exposed cel's (or video frame's) grid, or null when the layer (or a group it is in) is
 /// hidden or shows nothing at the frame. <see cref="Children"/> is null.</item>
 /// <item>Group: <see cref="Children"/> holds its members (always resolved, so the stack's shape doesn't depend on
 /// visibility); <see cref="Shown"/> is false when it or a group it is in is hidden.</item>
@@ -24,10 +24,13 @@ internal readonly record struct StackEntry(Layer Layer, SparseTileGrid? Grid, fl
 /// </summary>
 internal static class FrameStack
 {
-    /// <summary>Bottom-first entries for the top-level layers of <paramref name="doc"/> at <paramref name="frame"/>, groups resolved recursively.</summary>
-    public static StackEntry[] Resolve(Document doc, int frame) => Resolve(doc.Layers, frame, parentShown: true);
+    /// <summary>
+    /// Bottom-first entries for the top-level layers of <paramref name="doc"/> at <paramref name="frame"/>, groups
+    /// resolved recursively. <paramref name="skipVideo"/> treats video layers as hidden (the fill reference).
+    /// </summary>
+    public static StackEntry[] Resolve(Document doc, int frame, bool skipVideo = false) => Resolve(doc.Layers, frame, parentShown: true, skipVideo);
 
-    private static StackEntry[] Resolve(IReadOnlyList<Layer> layers, int frame, bool parentShown)
+    private static StackEntry[] Resolve(IReadOnlyList<Layer> layers, int frame, bool parentShown, bool skipVideo)
     {
         var entries = new StackEntry[layers.Count];
         for (int i = 0; i < entries.Length; i++)
@@ -36,7 +39,9 @@ internal static class FrameStack
             bool shown = parentShown && layer.Visible;
             entries[i] = layer switch
             {
-                GroupLayer g => new StackEntry(g, null, g.Opacity, g.BlendMode, g.ClipToBelow, shown, Resolve(g.Children, frame, shown)),
+                GroupLayer g => new StackEntry(g, null, g.Opacity, g.BlendMode, g.ClipToBelow, shown, Resolve(g.Children, frame, shown, skipVideo)),
+                VideoLayer v => new StackEntry(v, shown && !skipVideo && v.ClipFrameAt(frame) is { } clipFrame ? v.Clip.GridAt(clipFrame) : null,
+                    v.Opacity, v.BlendMode, v.ClipToBelow, shown && !skipVideo, null),
                 RasterLayer r => new StackEntry(r, shown ? r.Track.CelAt(frame)?.Grid : null, r.Opacity, r.BlendMode, r.ClipToBelow, shown, null),
                 _ => new StackEntry(layer, null, layer.Opacity, layer.BlendMode, layer.ClipToBelow, false, null),
             };

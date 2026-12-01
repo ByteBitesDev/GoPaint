@@ -88,7 +88,7 @@ public static class FloodFill
             ReadOnlySpan<uint> src;
             if (layerGrid is null)
             {
-                FrameCompositor.CompositeTile(doc, frame, coord, tile);
+                FrameCompositor.CompositeTile(doc, frame, coord, tile, skipVideo: true); // borders from drawings, not footage
                 src = tile;
             }
             else
