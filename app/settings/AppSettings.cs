@@ -1,0 +1,104 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using Godot;
+
+namespace Gopaint.App;
+
+/// <summary>One saved binding: a key or a mouse/pen button with modifiers.</summary>
+public sealed record BindingData(string Kind, long Code, bool Ctrl = false, bool Shift = false, bool Alt = false, bool Meta = false)
+{
+    public static BindingData? From(InputEvent e) => e switch
+    {
+        InputEventKey k => new("key", (long)(k.Keycode != Key.None ? k.Keycode : k.PhysicalKeycode), k.CtrlPressed, k.ShiftPressed, k.AltPressed, k.MetaPressed),
+        InputEventMouseButton b => new("mouse", (long)b.ButtonIndex, b.CtrlPressed, b.ShiftPressed, b.AltPressed, b.MetaPressed),
+        _ => null,
+    };
+
+    public InputEvent? ToEvent() => Kind switch
+    {
+        "key" => new InputEventKey { Keycode = (Key)Code, CtrlPressed = Ctrl, ShiftPressed = Shift, AltPressed = Alt, MetaPressed = Meta },
+        "mouse" => new InputEventMouseButton { ButtonIndex = (MouseButton)Code, CtrlPressed = Ctrl, ShiftPressed = Shift, AltPressed = Alt, MetaPressed = Meta, Pressed = true },
+        _ => null,
+    };
+}
+
+/// <summary>Where each panel is docked and how big the areas are.</summary>
+public sealed class LayoutData
+{
+    /// <summary>Area name ("left", "right", "bottom") → panel ids in tab order.</summary>
+    public Dictionary<string, List<string>> Areas { get; set; } = new();
+    /// <summary>Area name → id of the selected tab.</summary>
+    public Dictionary<string, string> Current { get; set; } = new();
+    public List<string> Hidden { get; set; } = new();
+    /// <summary>Splitter name → split offset.</summary>
+    public Dictionary<string, int> Splits { get; set; } = new();
+}
+
+/// <summary>
+/// Per-user app settings in <c>user://settings.json</c>: dock layout and shortcut overrides (only actions that
+/// differ from <see cref="Shortcuts"/>' defaults). Versioned; an unreadable or newer file is ignored, never fatal.
+/// Dev automation (<c>--screenshot</c>) runs <see cref="Ephemeral"/>: it neither reads nor writes the file, so demos
+/// are reproducible and never touch the user's setup.
+/// </summary>
+public sealed class AppSettings
+{
+    public const int CurrentVersion = 1;
+
+    public int Version { get; set; } = CurrentVersion;
+    public Dictionary<string, List<BindingData>> Bindings { get; set; } = new();
+    public LayoutData? Layout { get; set; }
+
+    public static bool Ephemeral { get; set; }
+
+    private static string FilePath => ProjectSettings.GlobalizePath("user://settings.json");
+    private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+
+    public static AppSettings Load()
+    {
+        if (Ephemeral || !File.Exists(FilePath)) return new AppSettings();
+        try
+        {
+            var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), Json);
+            if (s is null || s.Version > CurrentVersion) return new AppSettings();
+            return s;
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"Ignoring unreadable settings ({FilePath}): {ex.Message}");
+            return new AppSettings();
+        }
+    }
+
+    public void Save()
+    {
+        if (Ephemeral) return;
+        try
+        {
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"Could not save settings ({FilePath}): {ex.Message}");
+        }
+    }
+
+    /// <summary>Replaces the Input Map bindings of every overridden action.</summary>
+    public void ApplyBindings()
+    {
+        foreach (var (id, list) in Bindings)
+            if (InputMap.HasAction(id))
+                Shortcuts.SetBindings(id, list.Select(b => b.ToEvent()).OfType<InputEvent>());
+    }
+
+    /// <summary>Records the current Input Map: actions still at their defaults are left out.</summary>
+    public void CaptureBindings()
+    {
+        Bindings.Clear();
+        foreach (var id in Shortcuts.All)
+            if (!Shortcuts.IsDefault(id))
+                Bindings[id.ToString()] = Shortcuts.Bindings(id).Select(BindingData.From).OfType<BindingData>().ToList();
+    }
+}

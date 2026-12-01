@@ -20,6 +20,12 @@ public enum LayerChangeKind
 public sealed record LayersChangedEventArgs(Layer Layer, LayerChangeKind Kind);
 
 /// <summary>
+/// Keys of <paramref name="Layer"/> changed (which drawing shows at which frame), or — when it is null — the
+/// document's frame rate or length.
+/// </summary>
+public sealed record TimelineChangedEventArgs(Layer? Layer);
+
+/// <summary>
 /// Root of the model: canvas size, frame rate, and the layer stack (index 0 = bottom).
 /// Public members are read-only; edits go through commands or <see cref="DocumentBuilder"/> before
 /// the document is in use.
@@ -60,6 +66,9 @@ public sealed class Document
     /// <summary>Raised after the layer stack or a layer's properties change (command, undo, redo).</summary>
     public event Action<LayersChangedEventArgs>? LayersChanged;
 
+    /// <summary>Raised after keys, frame rate or length change (command, undo, redo).</summary>
+    public event Action<TimelineChangedEventArgs>? TimelineChanged;
+
     public Layer? FindLayer(LayerId id)
     {
         foreach (var l in _layers)
@@ -76,6 +85,8 @@ public sealed class Document
 
     internal void RaiseLayersChanged(Layer layer, LayerChangeKind kind) =>
         LayersChanged?.Invoke(new LayersChangedEventArgs(layer, kind));
+
+    internal void RaiseTimelineChanged(Layer? layer) => TimelineChanged?.Invoke(new TimelineChangedEventArgs(layer));
 
     internal CelId NewCelId() => new(_nextCelId++);
 

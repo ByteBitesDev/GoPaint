@@ -59,6 +59,32 @@ public sealed class Track<TCel> where TCel : Cel
 
     internal bool RemoveKey(int frame) => _keys.Remove(frame);
 
+    /// <summary>Removes every key (the library is untouched). For commands that swap a whole key set.</summary>
+    internal void ClearKeys() => _keys.Clear();
+
+    /// <summary>Frames that have a key, ascending.</summary>
+    public IEnumerable<int> KeyFrames => _keys.Keys;
+
+    /// <summary>True if a key sits exactly at <paramref name="frame"/>; <paramref name="cel"/> is its cel (null = blank).</summary>
+    public bool TryGetKey(int frame, out CelId? cel) => _keys.TryGetValue(frame, out cel);
+
+    /// <summary>Greatest key frame strictly before <paramref name="frame"/>, or null.</summary>
+    public int? PreviousKeyFrame(int frame)
+    {
+        int i = FloorKeyIndex(frame - 1);
+        return i < 0 ? null : _keys.Keys[i];
+    }
+
+    /// <summary>Smallest key frame strictly after <paramref name="frame"/>, or null.</summary>
+    public int? NextKeyFrame(int frame)
+    {
+        int i = FloorKeyIndex(frame) + 1;
+        return i < _keys.Count ? _keys.Keys[i] : null;
+    }
+
+    /// <summary>Frame of the last key, or null when the track has none.</summary>
+    public int? LastKeyFrame => _keys.Count == 0 ? null : _keys.Keys[^1];
+
     /// <summary>Index of the greatest key frame ≤ <paramref name="frame"/>, or -1.</summary>
     private int FloorKeyIndex(int frame)
     {

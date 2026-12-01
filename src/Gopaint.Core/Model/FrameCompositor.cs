@@ -38,8 +38,22 @@ public static class FrameCompositor
         ClearOutsideCanvas(doc, coord, dst);
     }
 
+    /// <summary>
+    /// The visible (composited, premultiplied) pixel at (<paramref name="x"/>, <paramref name="y"/>) of
+    /// <paramref name="frame"/> — what the eyedropper picks. 0 outside the canvas.
+    /// </summary>
+    public static uint SamplePixel(Document doc, int frame, int x, int y)
+    {
+        if (!doc.Bounds.Contains(x, y)) return 0;
+        var scratch = t_scratch ??= new Scratch();
+        var coord = TileCoord.FromPixel(x, y);
+        CompositeTile(doc, frame, coord, scratch.Sample);
+        return scratch.Sample[(y - coord.Y * Tile.Size) * Tile.Size + (x - coord.X * Tile.Size)];
+    }
+
     private sealed class Scratch
     {
+        public readonly uint[] Sample = new uint[Tile.PixelCount];
         public CompositeLayer[] Inputs = new CompositeLayer[16];
         public readonly uint[] Merged = new uint[Tile.PixelCount];
     }

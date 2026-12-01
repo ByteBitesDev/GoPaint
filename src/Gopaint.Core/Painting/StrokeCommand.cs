@@ -33,13 +33,15 @@ public sealed class StrokeCommand : ICommand
     public string Name { get; }
     public long MemoryBytes { get; }
     public IReadOnlyList<TileCoord> Tiles => _coords;
+    public RasterLayer Layer => _layer;
+    public RasterCel Cel => _cel;
 
     /// <summary>
     /// Builds the command from a stroke buffer without touching the document; returns null if the stroke
     /// changes nothing. Execute it through <see cref="CommandHistory"/>.
     /// </summary>
     public static StrokeCommand? Create(Document document, RasterLayer layer, RasterCel cel, StrokeBuffer buffer,
-        uint straightColor, StrokeMode mode)
+        uint straightColor, StrokeMode mode, string? name = null)
     {
         // Snapshot (freeze) the "before" tiles on this thread, then merge tiles in parallel — each tile is
         // independent and only read from shared state.
@@ -63,7 +65,7 @@ public sealed class StrokeCommand : ICommand
         var changes = new List<(TileCoord, Tile?, Tile?)>(coords.Length);
         foreach (var r in results) if (r is { } change) changes.Add(change);
         if (changes.Count == 0) return null;
-        string name = mode == StrokeMode.Erase ? "Erase" : "Brush stroke";
+        name ??= mode == StrokeMode.Erase ? "Erase" : "Brush stroke";
         return new StrokeCommand(document, layer, cel, name, changes.ToArray());
     }
 

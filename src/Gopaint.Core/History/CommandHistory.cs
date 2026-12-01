@@ -18,7 +18,8 @@ public interface IMergeableCommand : ICommand
 {
     /// <summary>
     /// Called after <paramref name="next"/> has been done. Return true to take over its effect (so undoing
-    /// this command also undoes <paramref name="next"/>), false to keep them as separate steps.
+    /// this command also undoes <paramref name="next"/>), false to keep them as separate steps. After a merge,
+    /// <see cref="ICommand.MemoryBytes"/> must include what <paramref name="next"/> keeps alive.
     /// </summary>
     bool TryMerge(ICommand next);
 }
@@ -62,6 +63,8 @@ public sealed class CommandHistory
         command.Do();
         if (mergeWithPrevious && _redo.Count == 0 && _undo.Last?.Value is IMergeableCommand last && last.TryMerge(command))
         {
+            _undoBytes += command.MemoryBytes;
+            Trim();
             Changed?.Invoke();
             return;
         }
@@ -79,6 +82,18 @@ public sealed class CommandHistory
         _undoBytes -= node.Value.MemoryBytes;
         node.Value.Undo();
         _redo.Push(node.Value);
+        Changed?.Invoke();
+        return true;
+    }
+
+    /// <summary>
+    /// Undoes the most recent step and forgets it (no redo): for a step that turned out to be pointless, such as
+    /// the drawing a stroke created on a blank frame when the stroke changed nothing.
+    /// </summary>
+    public bool Rollback()
+    {
+        if (!Undo()) return false;
+        _redo.Pop();
         Changed?.Invoke();
         return true;
     }

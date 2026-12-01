@@ -1,61 +1,123 @@
 using System;
 using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 using Godot;
 using Gopaint.App.Canvas;
 using Gopaint.App.Dev;
+using Gopaint.App.Layers;
+using Gopaint.App.Shell;
 using Gopaint.Core.Painting;
 
 namespace Gopaint.App;
 
-/// <summary>Root of the app window. Temporary layout until the dock shell (M6): canvas view + layer panel + status bar.</summary>
+/// <summary>
+/// Root of the app window: builds the <see cref="DockShell"/>, registers every user action in
+/// <see cref="ActionRegistry"/> (menus, keys and buttons all run them from there) and dispatches unhandled keys.
+/// </summary>
 public partial class Main : Control
 {
+    private DockShell _shell = null!;
     private CanvasView _canvas = null!;
     private Label _status = null!;
+    private ShortcutsDialog _shortcuts = null!;
     private AppState _app = null!;
     private Vector2 _cursorDoc;
 
     public override void _Ready()
     {
         _app = AppState.Instance;
-        _canvas = GetNode<CanvasView>("%CanvasView");
-        _status = GetNode<Label>("%Status");
+        RegisterActions();
+
+        _shell = new DockShell { Name = "Shell" };
+        AddChild(_shell);
+        _shell.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        _canvas = _shell.Canvas;
+        _status = _shell.Status;
+        _shortcuts = new ShortcutsDialog { Name = "Shortcuts" };
+        AddChild(_shortcuts);
 
         _canvas.ViewChanged += UpdateStatus;
         _canvas.CursorMoved += pos => { _cursorDoc = pos; UpdateStatus(); };
         _app.StateChanged += UpdateStatus;
+        _app.FrameChanged += UpdateStatus;
 
         _app.OpenDocument(DemoDocument.Create());
 
         // Dev aid for automated checks, e.g.:
-        //   godot --path . -- --screenshot=<file.png> [--zoom=4] [--rot=30] [--demo-layers] [--demo-strokes] [--undo]
+        //   godot --path . -- --screenshot=<file.png> [--zoom=4] [--rot=30] [--demo-layers] [--demo-merge[=N]] [--demo-drag]
+        //     [--demo-strokes] [--demo-timeline] [--perf-play] [--demo-fill] [--demo-dock] [--demo-shortcuts] [--demo-multi] [--undo]
         foreach (var arg in OS.GetCmdlineUserArgs())
             if (arg.StartsWith("--screenshot=")) CallDeferred(MethodName.RunDevScript, arg["--screenshot=".Length..]);
     }
 
-    public override void _ExitTree() => _app.StateChanged -= UpdateStatus;
+    public override void _ExitTree()
+    {
+        _app.StateChanged -= UpdateStatus;
+        _app.FrameChanged -= UpdateStatus;
+    }
 
     public override void _UnhandledKeyInput(InputEvent e)
     {
-        if (e.IsActionPressed(Shortcuts.Undo, allowEcho: true, exactMatch: true)) _app.Undo();
-        else if (e.IsActionPressed(Shortcuts.Redo, allowEcho: true, exactMatch: true)) _app.Redo();
-        else if (e.IsActionPressed(Shortcuts.ToolBrush, exactMatch: true)) _app.SetTool(ToolKind.Brush);
-        else if (e.IsActionPressed(Shortcuts.ToolEraser, exactMatch: true)) _app.SetTool(ToolKind.Eraser);
-        else if (e.IsActionPressed(Shortcuts.BrushSmaller, allowEcho: true, exactMatch: true)) ResizeBrush(1f / 1.2f);
-        else if (e.IsActionPressed(Shortcuts.BrushLarger, allowEcho: true, exactMatch: true)) ResizeBrush(1.2f);
-        else if (e.IsActionPressed(Shortcuts.StabilizerCycle, exactMatch: true)) _app.CycleStabilizer();
-        else if (e.IsActionPressed(Shortcuts.LayerNew, exactMatch: true)) _app.AddLayer();
-        else if (e.IsActionPressed(Shortcuts.LayerDuplicate, exactMatch: true)) _app.DuplicateActiveLayer();
-        else if (e.IsActionPressed(Shortcuts.LayerDelete, exactMatch: true)) _app.DeleteActiveLayer();
-        else if (e.IsActionPressed(Shortcuts.LayerClip, exactMatch: true)) _app.ToggleActiveClip();
-        else if (e.IsActionPressed(Shortcuts.LayerAlphaLock, exactMatch: true)) _app.ToggleActiveAlphaLock();
-        else if (e.IsActionPressed(Shortcuts.LayerSelectUp, allowEcho: true, exactMatch: true)) _app.SelectLayerRelative(1);
-        else if (e.IsActionPressed(Shortcuts.LayerSelectDown, allowEcho: true, exactMatch: true)) _app.SelectLayerRelative(-1);
-        else if (e.IsActionPressed(Shortcuts.LayerMoveUp, allowEcho: true, exactMatch: true)) _app.MoveActiveLayer(1);
-        else if (e.IsActionPressed(Shortcuts.LayerMoveDown, allowEcho: true, exactMatch: true)) _app.MoveActiveLayer(-1);
-        else return;
-        GetViewport().SetInputAsHandled();
+        if (ActionRegistry.Dispatch(e)) GetViewport().SetInputAsHandled();
+    }
+
+    /// <summary>Every user command, in menu order within its category; the separator groups follow the menus.</summary>
+    private void RegisterActions()
+    {
+        var a = _app;
+        bool Doc() => a.Document is not null && !a.IsStroking;
+        void Add(StringName id, string name, string category, System.Action run, Func<bool>? enabled = null, bool echo = false,
+            Func<bool>? isChecked = null, string? group = null) =>
+            ActionRegistry.Add(new AppAction(id, name, category, run, enabled ?? Doc, Echo: echo, Checked: isChecked, Group: group));
+
+        Add(Shortcuts.Undo, "Undo", "Edit", () => a.Undo(), () => Doc() && a.History.CanUndo, echo: true, group: "history");
+        Add(Shortcuts.Redo, "Redo", "Edit", () => a.Redo(), () => Doc() && a.History.CanRedo, echo: true, group: "history");
+        Add(Shortcuts.ColorSwap, "Swap foreground / background", "Edit", a.SwapColors, group: "colour");
+
+        Add(Shortcuts.ToolBrush, "Brush", "Tools", () => a.SetTool(ToolKind.Brush), isChecked: () => a.Tool == ToolKind.Brush, group: "tools");
+        Add(Shortcuts.ToolEraser, "Eraser", "Tools", () => a.SetTool(ToolKind.Eraser), isChecked: () => a.Tool == ToolKind.Eraser, group: "tools");
+        Add(Shortcuts.ToolFill, "Fill", "Tools", () => a.SetTool(ToolKind.Fill), isChecked: () => a.Tool == ToolKind.Fill, group: "tools");
+        Add(Shortcuts.ToolEyedropper, "Eyedropper", "Tools", () => a.SetTool(ToolKind.Eyedropper), isChecked: () => a.Tool == ToolKind.Eyedropper, group: "tools");
+        Add(Shortcuts.BrushSmaller, "Smaller brush", "Tools", () => ResizeBrush(1f / 1.2f), echo: true, group: "size");
+        Add(Shortcuts.BrushLarger, "Larger brush", "Tools", () => ResizeBrush(1.2f), echo: true, group: "size");
+        Add(Shortcuts.StabilizerCycle, "Cycle stabilizer", "Tools", a.CycleStabilizer, group: "size");
+
+        Add(Shortcuts.LayerNew, "New layer", "Layer", a.AddLayer, group: "make");
+        Add(Shortcuts.LayerDuplicate, "Duplicate layers", "Layer", a.DuplicateSelected, group: "make");
+        Add(Shortcuts.LayerDelete, "Delete layers", "Layer", a.DeleteSelected, () => Doc() && a.CanDeleteSelected, group: "make");
+        Add(Shortcuts.LayerMergeDown, "Merge down", "Layer", a.MergeDown, () => a.CanMergeDown, group: "merge");
+        Add(Shortcuts.LayerMergeSelected, "Merge selected layers", "Layer", a.MergeSelected, () => Doc() && a.CanMergeSelected, group: "merge");
+        Add(Shortcuts.LayerToggleVisible, "Show / hide layers", "Layer", a.ToggleSelectedVisible, group: "props");
+        Add(Shortcuts.LayerClip, "Clip to layer below", "Layer", a.ToggleActiveClip, isChecked: () => a.ActiveLayer?.ClipToBelow == true, group: "props");
+        Add(Shortcuts.LayerAlphaLock, "Alpha lock", "Layer", a.ToggleActiveAlphaLock, isChecked: () => a.ActiveLayer?.AlphaLock == true, group: "props");
+        Add(Shortcuts.LayerSelectUp, "Select layer above", "Layer", () => a.SelectLayerRelative(1), echo: true, group: "nav");
+        Add(Shortcuts.LayerSelectDown, "Select layer below", "Layer", () => a.SelectLayerRelative(-1), echo: true, group: "nav");
+        Add(Shortcuts.LayerMoveUp, "Move layer up", "Layer", () => a.MoveActiveLayer(1), echo: true, group: "nav");
+        Add(Shortcuts.LayerMoveDown, "Move layer down", "Layer", () => a.MoveActiveLayer(-1), echo: true, group: "nav");
+
+        Add(Shortcuts.PlayToggle, "Play / stop", "Frame", a.TogglePlayback, isChecked: () => a.IsPlaying, group: "play");
+        Add(Shortcuts.FramePrev, "Previous frame", "Frame", () => a.StepFrame(-1), echo: true, group: "nav");
+        Add(Shortcuts.FrameNext, "Next frame", "Frame", () => a.StepFrame(1), echo: true, group: "nav");
+        Add(Shortcuts.KeyPrev, "Previous key", "Frame", () => a.StepKey(-1), echo: true, group: "nav");
+        Add(Shortcuts.KeyNext, "Next key", "Frame", () => a.StepKey(1), echo: true, group: "nav");
+        Add(Shortcuts.DrawingNew, "New drawing", "Frame", () => a.NewDrawing(duplicate: false), group: "edit");
+        Add(Shortcuts.DrawingDuplicate, "Duplicate drawing", "Frame", () => a.NewDrawing(duplicate: true), group: "edit");
+        Add(Shortcuts.FrameInsert, "Insert frame (hold longer)", "Frame", a.InsertFrame, echo: true, group: "edit");
+        Add(Shortcuts.FrameDelete, "Delete frame (hold shorter)", "Frame", a.DeleteFrame, echo: true, group: "edit");
+        Add(Shortcuts.KeyRemove, "Remove key", "Frame", a.RemoveKey, group: "edit");
+        Add(Shortcuts.OnionToggle, "Onion skin", "Frame", () => a.SetOnion(enabled: !a.OnionEnabled), isChecked: () => a.OnionEnabled, group: "onion");
+
+        Add(Shortcuts.ViewFit, "Fit canvas", "View", () => _canvas.ResetView(), () => a.Document is not null);
+        Add(Shortcuts.View100, "Actual pixels (100%)", "View", () => _canvas.ZoomTo100(), () => a.Document is not null);
+        Add(Shortcuts.ViewResetRotation, "Reset rotation", "View", () => _canvas.ResetRotation(), () => a.Document is not null);
+
+        ActionRegistry.Add(new AppAction(Shortcuts.HoldPan, "Pan", "Canvas", null, Hold: true));
+        ActionRegistry.Add(new AppAction(Shortcuts.HoldRotate, "Rotate view", "Canvas", null, Hold: true));
+        ActionRegistry.Add(new AppAction(Shortcuts.HoldPick, "Eyedropper", "Canvas", null, Hold: true));
+
+        ActionRegistry.Add(new AppAction(Shortcuts.LayoutReset, "Reset layout", "Window", () => _shell.ResetLayout()));
+        ActionRegistry.Add(new AppAction(Shortcuts.ShortcutsDialog, "Shortcuts…", "Window", () => _shortcuts.PopupCentered()));
     }
 
     private void ResizeBrush(float factor) =>
@@ -67,12 +129,12 @@ public partial class Main : Control
         var brush = _app.CurrentBrush;
         string size = doc is null ? "—" : $"{doc.Width}×{doc.Height}";
         string undo = _app.History.NextUndoName is { } n ? $"undo: {n} ({_app.History.UndoCount})" : "nothing to undo";
+        string layers = _app.SelectedLayers.Count > 1 ? $"{_app.SelectedLayers.Count} layers selected (active: {_app.ActiveLayer?.Name})" : $"layer {_app.ActiveLayer?.Name ?? "—"}";
         _status.Text =
-            $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · layer {_app.ActiveLayer?.Name ?? "—"} · {undo}   |   " +
+            $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · {layers} · " +
+            $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")} · {undo}   |   " +
             $"{size} · {_canvas.Zoom * 100f:0.#}% · {Mathf.RadToDeg(_canvas.RotationRadians):0.#}° · " +
-            $"{Mathf.FloorToInt(_cursorDoc.X)}, {Mathf.FloorToInt(_cursorDoc.Y)}   |   " +
-            "B brush · E eraser · [ ] size · S stabilizer · Ctrl+Z/Ctrl+Shift+Z · Space/R/middle-drag · wheel · Home · " +
-            "Ctrl+Shift+N new layer · Ctrl+J dup · Alt+[ ] select · Ctrl+[ ] move · Ctrl+Alt+G clip · / alpha lock";
+            $"{Mathf.FloorToInt(_cursorDoc.X)}, {Mathf.FloorToInt(_cursorDoc.Y)}";
     }
 
     // ---------------------------------------------------------------- dev automation
@@ -80,6 +142,8 @@ public partial class Main : Control
     private async void RunDevScript(string screenshotPath)
     {
         OS.LowProcessorUsageMode = false; // otherwise an idle app stops drawing and FramePostDraw never fires
+        // Let the containers finish laying out first: demos measure widget positions to aim synthetic input.
+        for (int i = 0; i < 5; i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         var args = OS.GetCmdlineUserArgs();
         bool demoStrokes = Array.IndexOf(args, "--demo-strokes") >= 0;
         foreach (var arg in args)
@@ -89,10 +153,20 @@ public partial class Main : Control
         }
 
         if (Array.IndexOf(args, "--demo-layers") >= 0) await DrawDemoLayers();
+        foreach (var arg in args)
+            if (arg == "--demo-merge" || arg.StartsWith("--demo-merge=")) DemoMerge(arg.Length > 13 ? int.Parse(arg[13..]) : 1);
+        if (Array.IndexOf(args, "--demo-drag") >= 0) await DemoDragRow();
+        if (Array.IndexOf(args, "--demo-dock") >= 0) await DemoDock();
+        if (Array.IndexOf(args, "--demo-multi") >= 0) await DemoMulti();
+        if (Array.IndexOf(args, "--demo-shortcuts") >= 0) await DemoShortcuts();
         if (demoStrokes) await DrawDemoStrokes();
+        if (Array.IndexOf(args, "--demo-timeline") >= 0) await DrawDemoTimeline();
+        if (Array.IndexOf(args, "--perf-play") >= 0) await RunPerfPlayback();
+        if (Array.IndexOf(args, "--demo-fill") >= 0) await DemoFill();
         if (Array.IndexOf(args, "--perf") >= 0) await RunPerfStrokes();
         if (Array.IndexOf(args, "--undo") >= 0) _app.Undo();
 
+        _shell.SaveLayoutNow(); // no-op unless --keep-settings
         for (int i = 0; i < 3; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
         var err = GetViewport().GetTexture().GetImage().SavePng(screenshotPath);
         GD.Print($"screenshot {screenshotPath}: {err} · history: {_app.History.UndoCount} undo / {_app.History.RedoCount} redo");
@@ -137,6 +211,273 @@ public partial class Main : Control
         _app.UpdateCurrentBrush(b => b with { Diameter = 260f, Hardness = 0.7f, Color = Gopaint.Core.Imaging.Rgba.Pack(255, 210, 0, 255) });
         await Stroke(t => Screen(100 + t * 1700, 380 + t * 300), _ => 1f);
         _app.UpdateCurrentBrush(b => b with { Diameter = 40f });
+    }
+
+    /// <summary>
+    /// Merges the active layer down <paramref name="times"/> times through the real path (Ctrl+E). After
+    /// --demo-layers the first merge bakes the clipped band into "Shapes" (band stays inside the discs, now under
+    /// Shapes' Multiply); a second merges "Shapes" into "Paper" (bottom, Normal 100%) and must change nothing on screen.
+    /// </summary>
+    private void DemoMerge(int times)
+    {
+        for (int i = 0; i < times; i++)
+        {
+            string name = _app.ActiveLayer?.Name ?? "—";
+            bool can = _app.CanMergeDown;
+            _app.MergeDown();
+            GD.Print(can ? $"merged '{name}' down into '{_app.ActiveLayer?.Name}'" : $"merge down of '{name}' unavailable: {_app.MergeDownBlocker}");
+        }
+    }
+
+    /// <summary>
+    /// Drags the bottom layer row above the top row with synthetic mouse events, through Godot's real GUI
+    /// drag-and-drop path (threshold, forwarding, drop). Expect one "Move layer" step and that layer on top.
+    /// </summary>
+    private async Task DemoDragRow()
+    {
+        var panel = (LayersPanel)_shell.Panels["layers"];
+        var doc = _app.Document!;
+        var bottom = doc.Layers[0];
+        var top = doc.Layers[^1];
+        Vector2 from = panel.RowGlobalRect(bottom).GetCenter(), to = panel.RowGlobalRect(top).Position + new Vector2(60, 3);
+        await DragMouse(from, to);
+        GD.Print($"drag: '{bottom.Name}' now at index {doc.IndexOf(bottom)} of {doc.Layers.Count - 1} · undo: {_app.History.NextUndoName}");
+    }
+
+    /// <summary>
+    /// Docking through the real tab drag: the Layers tab (default: lower right section) is dragged onto the
+    /// lower-left section — which is hidden until a tab drag starts, so the target is measured during the drag. The
+    /// right area must keep only Colour, now full height. Then Window → Dock puts Timeline in the upper-left section,
+    /// above Layers, and the bottom area disappears.
+    /// </summary>
+    private async Task DemoDock()
+    {
+        Vector2 from = _shell.TabGlobalRect("layers").GetCenter();
+        string target = DockShell.Section(DockShell.Left, 1);
+        await DragMouse(from, () =>
+        {
+            var bar = _shell.AreaTabBarGlobalRect(target);
+            return bar.Size.X > 0 ? new Vector2(bar.Position.X + 40, bar.GetCenter().Y) : from + new Vector2(-200, 0);
+        });
+        for (int i = 0; i < 3; i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        string afterDrag = $"layers in {_shell.AreaOf("layers")}, colour in {_shell.AreaOf("colour")}";
+        _shell.MovePanel("timeline", DockShell.Section(DockShell.Left, 0));
+        for (int i = 0; i < 3; i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        GD.Print($"dock: after tab drag {afterDrag} · timeline in {_shell.AreaOf("timeline")}");
+    }
+
+    /// <summary>
+    /// Rebinding through the Shortcuts dialog's capture path: Undo gets F2, Redo the mouse "forward" button. Then F2
+    /// is pressed through the input pipeline (must undo), the forward button clicked on the canvas (must redo), and
+    /// a conflict is checked (B is the brush's). Leaves the dialog and the Edit menu open for the screenshot.
+    /// </summary>
+    private async Task DemoShortcuts()
+    {
+        _app.AddLayer();
+        _app.AddLayer();
+        _shortcuts.PopupCentered();
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        _shortcuts.Capture(Shortcuts.Undo, Shortcuts.Key(Key.F2));
+        _shortcuts.Capture(Shortcuts.Redo, Shortcuts.Mouse(MouseButton.Xbutton2));
+        _shortcuts.Hide();
+        int before = _app.History.UndoCount;
+        Input.ParseInputEvent(new InputEventKey { Keycode = Key.F2, PhysicalKeycode = Key.F2, Pressed = true });
+        Input.ParseInputEvent(new InputEventKey { Keycode = Key.F2, PhysicalKeycode = Key.F2, Pressed = false });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        int afterUndo = _app.History.UndoCount;
+        var at = _canvas.GetGlobalRect().GetCenter();
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Xbutton2, Pressed = true, Position = at, GlobalPosition = at });
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Xbutton2, Pressed = false, Position = at, GlobalPosition = at });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        GD.Print($"shortcuts: undo = [{Shortcuts.Describe(Shortcuts.Undo)}] redo = [{Shortcuts.Describe(Shortcuts.Redo)}] · " +
+                 $"F2: {before}→{afterUndo} undo steps · forward button: →{_app.History.UndoCount} · " +
+                 $"B is used by: {string.Join(", ", Shortcuts.UsersOf(Shortcuts.Key(Key.B)).Select(id => ActionRegistry.Find(id)?.Name))}");
+        _shortcuts.PopupCentered();
+        var edit = _shell.Menu.GetChild<PopupMenu>(0);
+        edit.Position = (Vector2I)(_shell.Menu.GetGlobalRect().Position + new Vector2(4, _shell.Menu.Size.Y));
+        edit.Popup();
+    }
+
+    /// <summary>Multi-select Shapes + Ink (as Ctrl+click would), hide/show them, then merge them with the menu action.</summary>
+    private async Task DemoMulti()
+    {
+        var doc = _app.Document!;
+        var shapes = (Gopaint.Core.Model.RasterLayer)doc.Layers[1];
+        var ink = (Gopaint.Core.Model.RasterLayer)doc.Layers[2];
+        _app.SetSelection(new[] { shapes, ink }, ink);
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        ActionRegistry.Run(Shortcuts.LayerToggleVisible);
+        bool hidden = !shapes.Visible && !ink.Visible;
+        ActionRegistry.Run(Shortcuts.LayerToggleVisible);
+        bool merged = ActionRegistry.Run(Shortcuts.LayerMergeSelected);
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        GD.Print($"multi: hide both → {hidden}, shown again → {shapes.Visible && ink.Visible} · merge ran {merged} → layers " +
+                 string.Join(",", doc.Layers.Select(l => l.Name)) + $" · active {_app.ActiveLayer?.Name} · undo: {_app.History.NextUndoName}");
+    }
+
+    /// <summary>
+    /// Presses at <paramref name="from"/>, moves to <paramref name="to"/> in steps and releases, through Godot's GUI
+    /// drag-and-drop. Godot takes drop positions from the real cursor, so this also warps the OS mouse.
+    /// </summary>
+    private Task DragMouse(Vector2 from, Vector2 to) => DragMouse(from, () => to);
+
+    /// <summary>As above, with the target re-measured on every step (it may only appear once the drag has started).</summary>
+    private async Task DragMouse(Vector2 from, Func<Vector2> target)
+    {
+        var to = target();
+        Input.WarpMouse(from);
+        Input.ParseInputEvent(new InputEventMouseButton
+        {
+            ButtonIndex = MouseButton.Left, Pressed = true, ButtonMask = MouseButtonMask.Left, Position = from, GlobalPosition = from,
+        });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        var last = from;
+        for (int i = 1; i <= 12; i++)
+        {
+            to = target();
+            Vector2 p = from.Lerp(to, i / 12f), step = p - last; // the drag threshold counts Relative
+            last = p;
+            Input.WarpMouse(p);
+            Input.ParseInputEvent(new InputEventMouseMotion { Position = p, GlobalPosition = p, Relative = step, ButtonMask = MouseButtonMask.Left });
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Left, Pressed = false, Position = to, GlobalPosition = to });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+    }
+
+    /// <summary>
+    /// A bouncing-ball flipbook on "Ink" through the real paths: a ring painted on frame 1, F7 (new drawing → next
+    /// frame) and another ring, four times; a stroke on a blank frame (auto-key); "+ Frame" lengthens drawing 2's
+    /// hold. Ends on frame 3 so the onion skin shows two red drawings behind and two green ahead. Prints the keys.
+    /// </summary>
+    private async Task DrawDemoTimeline()
+    {
+        var origin = _canvas.GetGlobalRect().Position;
+        Vector2 Screen(float docX, float docY) => origin + _canvas.ViewTransform * new Vector2(docX, docY);
+        var doc = _app.Document!;
+        var ink = (Gopaint.Core.Model.RasterLayer)doc.Layers[2];
+        _app.SetActiveLayer(ink);
+        _app.SetTiming(12, 8);
+        _app.UpdateCurrentBrush(b => b with { Diameter = 14f, Hardness = 0.9f, Color = Gopaint.Core.Imaging.Rgba.Pack(25, 25, 35, 255) });
+
+        float[] xs = { 360, 640, 920, 1200, 1480 };
+        float[] ys = { 260, 620, 820, 620, 260 };
+        for (int i = 0; i < xs.Length; i++)
+        {
+            if (i > 0) _app.NewDrawing(duplicate: false);
+            float cx = xs[i], cy = ys[i];
+            await Stroke(t => Screen(cx + MathF.Cos(t * MathF.Tau) * 110, cy + MathF.Sin(t * MathF.Tau) * 110), _ => 1f, steps: 60);
+        }
+        // A layer with no keys: a stroke on frame 3 must create a drawing there (one undo step), frames 1–2 stay empty.
+        _app.SetCurrentFrame(0);
+        _app.AddLayer();
+        var marks = _app.ActiveLayer!;
+        _app.RemoveKey(); // its only key → the layer shows nothing anywhere
+        _app.SetCurrentFrame(2);
+        int undoBefore = _app.History.UndoCount;
+        _app.UpdateCurrentBrush(b => b with { Color = Gopaint.Core.Imaging.Rgba.Pack(230, 150, 0, 255) });
+        await Stroke(t => Screen(900 + t * 200, 980), _ => 1f, steps: 20);
+        GD.Print($"blank-frame stroke on '{marks.Name}': keys " + string.Join(" ", marks.Track.KeyFrames.Select(f => f + 1)) +
+                 $" · +{_app.History.UndoCount - undoBefore} undo step ('{_app.History.NextUndoName}')");
+        _app.SetActiveLayer(ink);
+        _app.SetCurrentFrame(4);
+        _app.UpdateCurrentBrush(b => b with { Color = Gopaint.Core.Imaging.Rgba.Pack(200, 40, 40, 255) });
+        await Stroke(t => Screen(1480 - 60 + t * 120, 260), _ => 1f, steps: 20); // a red mark on drawing 5
+        _app.SetCurrentFrame(1);
+        _app.InsertFrame(); // drawing 2 holds two frames
+        _app.SetCurrentFrame(3); // drawing 3 (frames 4)
+        GD.Print("timeline: " + string.Join(" ", ink.Track.Keys.Select(k => $"{k.Key + 1}:{(k.Value is { } c ? c.ToString() : "blank")}")) +
+                 $" · length {doc.FrameCount} @ {doc.Fps} fps · undo: {_app.History.NextUndoName} ({_app.History.UndoCount})");
+    }
+
+    /// <summary>
+    /// Worst case for frame switching: every layer (full-canvas Paper included) gets a different drawing on every
+    /// frame, so each step re-composites the whole canvas. Prints the frame.show timings.
+    /// </summary>
+    private async Task RunPerfPlayback()
+    {
+        var doc = _app.Document!;
+        int frames = 24;
+        foreach (var layer in doc.Layers)
+        {
+            _app.SetActiveLayer((Gopaint.Core.Model.RasterLayer)layer);
+            _app.SetCurrentFrame(0);
+            for (int f = 1; f < frames; f++) _app.NewDrawing(duplicate: true); // copies share tiles but are distinct grids
+        }
+        _app.SetCurrentFrame(0);
+        for (int i = 0; i < 10; i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        Dev.DevStats.Reset();
+        Dev.DevStats.Enabled = true;
+        for (int f = 1; f < frames; f++)
+        {
+            _app.SetCurrentFrame(f);
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
+        Dev.DevStats.Enabled = false;
+        GD.Print($"perf-play ({doc.Width}×{doc.Height}, {doc.Layers.Count} layers all changing every frame, budget {1000.0 / doc.Fps:0.0} ms):\n" + Dev.DevStats.Report());
+    }
+
+    /// <summary>
+    /// Fill + eyedropper through the real input path. Ink gets a closed ring (left) and a ring with a ~6 px gap
+    /// (right); a new "Colour" layer under Ink is filled from the visible picture: yellow inside the left ring, then
+    /// blue in the right ring without gap closing (must leak, then undone) and with close gaps = 12 (must not).
+    /// Finally Alt+click on the yellow picks it. Prints what happened.
+    /// </summary>
+    private async Task DemoFill()
+    {
+        var origin = _canvas.GetGlobalRect().Position;
+        Vector2 Screen(float docX, float docY) => origin + _canvas.ViewTransform * new Vector2(docX, docY);
+        var doc = _app.Document!;
+        _app.SetActiveLayer((Gopaint.Core.Model.RasterLayer)doc.Layers[2]); // Ink
+        _app.SetTool(ToolKind.Brush);
+        _app.UpdateCurrentBrush(b => b with { Diameter = 10f, Hardness = 0.8f, PressureSize = false, Color = Gopaint.Core.Imaging.Rgba.Pack(20, 20, 30, 255) });
+        const float r = 150f, gap = 0.12f; // rad: 18 px between the end dabs' centres, ≈ 9 px open after their soft edges
+        await Stroke(t => Screen(420 + MathF.Cos(t * MathF.Tau) * r, 820 + MathF.Sin(t * MathF.Tau) * r), _ => 1f, steps: 160);
+        await Stroke(t => { float a = -MathF.PI / 2 + gap / 2 + t * (MathF.Tau - gap); return Screen(1500 + MathF.Cos(a) * r, 820 + MathF.Sin(a) * r); },
+            _ => 1f, steps: 160);
+
+        _app.SetActiveLayer((Gopaint.Core.Model.RasterLayer)doc.Layers[1]); // Shapes → new layer goes between Shapes and Ink
+        _app.AddLayer();
+        _app.SetLayerProperties(_app.ActiveLayer!, p => p with { Name = "Colour" });
+        var colour = _app.ActiveLayer!;
+        _app.SetTool(ToolKind.Fill);
+        _app.UpdateFill(f => f with { Source = Gopaint.Core.Painting.FillSource.Picture, Expand = 1, CloseGaps = 0 });
+
+        _app.SetForeground(Gopaint.Core.Imaging.Rgba.Pack(255, 205, 40, 255));
+        await Click(Screen(420, 820));
+        _app.SetForeground(Gopaint.Core.Imaging.Rgba.Pack(70, 140, 255, 255));
+        await Click(Screen(1500, 820));
+        bool leaked = colour.Track.CelAt(0)!.Grid.GetPixel(1500, 600) != 0; // just outside the top of the ring
+        _app.Undo();
+        _app.UpdateFill(f => f with { CloseGaps = 12 });
+        await Click(Screen(1500, 820));
+        var grid = colour.Track.CelAt(0)!.Grid;
+        bool leakedClosed = grid.GetPixel(1500, 600) != 0, filled = grid.GetPixel(1500, 820) != 0;
+
+        Input.ParseInputEvent(new InputEventKey { Keycode = Key.Alt, Pressed = true });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        await Click(Screen(420, 820));
+        Input.ParseInputEvent(new InputEventKey { Keycode = Key.Alt, Pressed = false });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        uint fg = _app.Foreground;
+        // The pen's lower barrel button arrives as a right click: by default it picks too.
+        var blueAt = Screen(1500, 820);
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Right, Pressed = true, ButtonMask = MouseButtonMask.Right, Position = blueAt, GlobalPosition = blueAt });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Right, Pressed = false, Position = blueAt, GlobalPosition = blueAt });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        uint pen = _app.Foreground;
+        static string Hex(uint c) => $"#{Gopaint.Core.Imaging.Rgba.R(c):X2}{Gopaint.Core.Imaging.Rgba.G(c):X2}{Gopaint.Core.Imaging.Rgba.B(c):X2}";
+        GD.Print($"fill: gap leaks without closing: {leaked} · with close gaps 12: leaks {leakedClosed}, inside filled {filled} · " +
+                 $"Alt-pick → {Hex(fg)} · pen-button pick → {Hex(pen)} · undo: {_app.History.NextUndoName} ({_app.History.UndoCount})");
+    }
+
+    private async Task Click(Vector2 at)
+    {
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Left, Pressed = true, ButtonMask = MouseButtonMask.Left, Position = at, GlobalPosition = at });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        Input.ParseInputEvent(new InputEventMouseButton { ButtonIndex = MouseButton.Left, Pressed = false, Position = at, GlobalPosition = at });
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
     }
 
     /// <summary>Big brush + big eraser strokes with paint-loop timings (the "lag with large brushes" case).</summary>

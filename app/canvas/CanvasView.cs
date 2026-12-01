@@ -10,7 +10,8 @@ namespace Gopaint.App.Canvas;
 /// <summary>
 /// Viewport onto the <see cref="AppState"/> document: pan / zoom / rotate via a view transform on one root
 /// RenderingServer canvas item; tiles are drawn by <see cref="TileDisplay"/> beneath it. Left-drag paints with
-/// the current tool; navigation uses held actions (Space = pan, R = rotate), middle-drag, wheel and gestures.
+/// the current tool (brush / eraser stroke, fill click, eyedropper drag; holding Alt picks with any tool);
+/// navigation uses held actions (Space = pan, R = rotate), middle-drag, wheel and gestures.
 /// </summary>
 public partial class CanvasView : Control
 {
@@ -33,7 +34,10 @@ public partial class CanvasView : Control
     private Rid _tilesRoot;  // parent of all tile items (draw index 1 under _root)
     private Rid _overlay;    // screen-space brush outline, above _root
     private ShaderMaterial? _checkerMaterial;
+    private Rid _onionRoot;  // onion-skin drawings (draw index 2 under _root: above the composite)
     private TileDisplay? _tiles;
+    private OnionDisplay? _onion;
+    private ExposureSnapshot? _shown; // what each layer shows on screen now, to refresh only what a frame change alters
     private Document? _document;
 
     private float _zoom = 1f;
@@ -41,7 +45,7 @@ public partial class CanvasView : Control
     private Vector2 _origin; // control-local position of document pixel (0,0)
     private bool _userMovedView;
 
-    private enum Drag { None, Pan, Rotate, Paint }
+    private enum Drag { None, Pan, Rotate, Paint, Fill, Pick }
     private Drag _drag;
     private Vector2 _lastMouse;
     private Vector2? _hoverLocal;
@@ -82,6 +86,11 @@ public partial class CanvasView : Control
         RenderingServer.CanvasItemSetDrawIndex(_tilesRoot, 1);
         _tiles = new TileDisplay(_tilesRoot); // tiles never overlap each other, so their order is irrelevant
 
+        _onionRoot = RenderingServer.CanvasItemCreate();
+        RenderingServer.CanvasItemSetParent(_onionRoot, _root);
+        RenderingServer.CanvasItemSetDrawIndex(_onionRoot, 2);
+        _onion = new OnionDisplay(_onionRoot);
+
         _overlay = RenderingServer.CanvasItemCreate();
         RenderingServer.CanvasItemSetParent(_overlay, GetCanvasItem());
         RenderingServer.CanvasItemSetDrawIndex(_overlay, 1);
@@ -89,7 +98,8 @@ public partial class CanvasView : Control
         Resized += OnResized;
         MouseExited += () => { _hoverLocal = null; UpdateOverlay(); };
         _app.DocumentChanged += OnDocumentChanged;
-        _app.StateChanged += UpdateOverlay;
+        _app.StateChanged += OnStateChanged;
+        _app.FrameChanged += OnFrameChanged;
         if (_app.Document is not null) OnDocumentChanged();
         ApplyView();
     }
@@ -97,17 +107,21 @@ public partial class CanvasView : Control
     public override void _ExitTree()
     {
         _app.DocumentChanged -= OnDocumentChanged;
-        _app.StateChanged -= UpdateOverlay;
+        _app.StateChanged -= OnStateChanged;
+        _app.FrameChanged -= OnFrameChanged;
         if (_document is not null)
         {
             _document.TilesChanged -= OnTilesChanged;
             _document.LayersChanged -= OnLayersChanged;
+            _document.TimelineChanged -= OnTimelineChanged;
         }
         _tiles?.Dispose();
         _tiles = null;
-        foreach (var rid in new[] { _overlay, _tilesRoot, _checker, _root })
+        _onion?.Dispose();
+        _onion = null;
+        foreach (var rid in new[] { _overlay, _onionRoot, _tilesRoot, _checker, _root })
             if (rid.IsValid) RenderingServer.FreeRid(rid);
-        _overlay = _tilesRoot = _checker = _root = default;
+        _overlay = _onionRoot = _tilesRoot = _checker = _root = default;
     }
 
     private void OnDocumentChanged()
@@ -116,15 +130,19 @@ public partial class CanvasView : Control
         {
             _document.TilesChanged -= OnTilesChanged;
             _document.LayersChanged -= OnLayersChanged;
+            _document.TimelineChanged -= OnTimelineChanged;
         }
         _document = _app.Document;
         if (_document is null) return;
         _document.TilesChanged += OnTilesChanged;
         _document.LayersChanged += OnLayersChanged;
+        _document.TimelineChanged += OnTimelineChanged;
 
         RenderingServer.CanvasItemClear(_checker);
         RenderingServer.CanvasItemAddRect(_checker, new Rect2(0, 0, _document.Width, _document.Height), Colors.White);
         _tiles!.Rebuild(_document, _app.CurrentFrame);
+        _shown = ExposureSnapshot.Capture(_document, _app.CurrentFrame);
+        RefreshOnion();
         _userMovedView = false;
         FitToView();
     }
@@ -157,7 +175,56 @@ public partial class CanvasView : Control
         {
             _tiles!.RefreshMany(_document, _app.CurrentFrame, _document.CanvasTiles);
         }
+        _shown = ExposureSnapshot.Capture(_document, _app.CurrentFrame);
         Dev.DevStats.Stop($"layers.refresh{e.Kind}", t);
+    }
+
+    // ---------------------------------------------------------------- frames & onion skin
+
+    private void OnFrameChanged()
+    {
+        ShowCurrentExposures();
+        RefreshOnion();
+    }
+
+    private void OnTimelineChanged(TimelineChangedEventArgs e) => ShowCurrentExposures();
+
+    /// <summary>
+    /// Re-composites only the tiles whose exposed drawings differ from what is on screen: nothing across a hold,
+    /// the old and new drawings' tiles where a layer's key changes.
+    /// </summary>
+    private void ShowCurrentExposures()
+    {
+        if (_document is null) return;
+        long t = Dev.DevStats.Start();
+        var now = ExposureSnapshot.Capture(_document, _app.CurrentFrame);
+        if (_shown?.ChangedTiles(now) is { } changed)
+        {
+            if (changed.Count > 0) _tiles!.RefreshMany(_document, _app.CurrentFrame, changed);
+        }
+        else
+        {
+            _tiles!.RefreshMany(_document, _app.CurrentFrame, _document.CanvasTiles);
+        }
+        _shown = now;
+        Dev.DevStats.Stop("frame.show", t);
+    }
+
+    private void OnStateChanged()
+    {
+        UpdateOverlay();
+        RefreshOnion(); // active layer, onion settings, playback, and every history step (keys, strokes, undo)
+    }
+
+    /// <summary>Onion skin of the active layer around the current frame; hidden while playing or when off.</summary>
+    private void RefreshOnion()
+    {
+        if (_onion is null || _document is null) return;
+        bool show = _app.OnionEnabled && !_app.IsPlaying && _app.ActiveLayer is { Visible: true };
+        var cels = show
+            ? OnionSkin.Neighbours(_app.ActiveLayer!.Track, _app.CurrentFrame, _app.OnionBack, _app.OnionForward, _document.FrameCount)
+            : new List<OnionCel>();
+        _onion.Show(_document, cels);
     }
 
     public override void _Process(double delta) => RefreshStrokePreview();
@@ -224,10 +291,11 @@ public partial class CanvasView : Control
     {
         if (!_root.IsValid) return;
         RenderingServer.CanvasItemSetTransform(_root, ViewTransform);
-        if (_tiles is not null)
-            _tiles.Filter = _zoom >= NearestFilterZoom
-                ? RenderingServer.CanvasItemTextureFilter.Nearest
-                : RenderingServer.CanvasItemTextureFilter.Linear;
+        var filter = _zoom >= NearestFilterZoom
+            ? RenderingServer.CanvasItemTextureFilter.Nearest
+            : RenderingServer.CanvasItemTextureFilter.Linear;
+        if (_tiles is not null) _tiles.Filter = filter;
+        if (_onion is not null) _onion.Filter = filter;
         UpdateOverlay();
         EmitSignal(SignalName.ViewChanged);
     }
@@ -245,7 +313,8 @@ public partial class CanvasView : Control
     {
         if (!_overlay.IsValid) return;
         RenderingServer.CanvasItemClear(_overlay);
-        if (_hoverLocal is not { } p || _drag is Drag.Pan or Drag.Rotate) return;
+        if (_hoverLocal is not { } p || _drag is Drag.Pan or Drag.Rotate or Drag.Pick) return;
+        if (_app.Tool is not (ToolKind.Brush or ToolKind.Eraser) || Input.IsActionPressed(Shortcuts.HoldPick)) return;
         float radius = _app.CurrentBrush.Diameter * 0.5f * _zoom;
         if (radius < 2f) return; // the cross cursor is enough
         var points = new List<Vector2>(65);
@@ -299,14 +368,34 @@ public partial class CanvasView : Control
         if (mb.Pressed && _drag == Drag.None)
         {
             GrabFocus();
+            // Other buttons (middle, pen barrel = right, back/forward) do whatever they are bound to: a hold action
+            // drags with that button; any other action just runs.
+            Drag held = Drag.None;
+            if (mb.ButtonIndex != MouseButton.Left)
+            {
+                var hold = ActionRegistry.HoldFor(mb);
+                held = hold?.Id == Shortcuts.HoldPan ? Drag.Pan
+                    : hold?.Id == Shortcuts.HoldRotate ? Drag.Rotate
+                    : hold?.Id == Shortcuts.HoldPick ? Drag.Pick
+                    : Drag.None;
+                if (held == Drag.None)
+                {
+                    if (ActionRegistry.Dispatch(mb)) AcceptEvent();
+                    return;
+                }
+            }
             Drag mode = mb.ButtonIndex switch
             {
-                MouseButton.Middle => Drag.Pan,
+                not MouseButton.Left => held,
                 MouseButton.Left when Input.IsActionPressed(Shortcuts.HoldRotate) => Drag.Rotate,
                 MouseButton.Left when Input.IsActionPressed(Shortcuts.HoldPan) => Drag.Pan,
-                MouseButton.Left => Drag.Paint,
-                _ => Drag.None,
+                MouseButton.Left when Input.IsActionPressed(Shortcuts.HoldPick) || _app.Tool == ToolKind.Eyedropper => Drag.Pick,
+                MouseButton.Left when _app.Tool == ToolKind.Fill => Drag.Fill,
+                _ => Drag.Paint,
             };
+            var docPos = DocumentPositionAt(mb.Position);
+            if (mode == Drag.Pick) _app.PickColor(Mathf.FloorToInt(docPos.X), Mathf.FloorToInt(docPos.Y));
+            if (mode == Drag.Fill) _app.FillAt(Mathf.FloorToInt(docPos.X), Mathf.FloorToInt(docPos.Y)); // the button is held until release
             if (mode == Drag.Paint)
             {
                 if (!_brushTool.Begin(DocumentPositionAt(mb.Position), _lastPenInverted)) mode = Drag.None;
@@ -320,20 +409,20 @@ public partial class CanvasView : Control
             if (mode != Drag.None)
             {
                 _drag = mode;
+                _dragButton = mb.ButtonIndex;
                 _lastMouse = mb.Position;
                 UpdateOverlay();
                 AcceptEvent();
             }
         }
-        else if (!mb.Pressed && _drag != Drag.None && IsDragButton(mb.ButtonIndex))
+        else if (!mb.Pressed && _drag != Drag.None && mb.ButtonIndex == _dragButton)
         {
             EndDrag();
             AcceptEvent();
         }
     }
 
-    private bool IsDragButton(MouseButton button) =>
-        _drag == Drag.Pan ? button is MouseButton.Middle or MouseButton.Left : button == MouseButton.Left;
+    private MouseButton _dragButton;
 
     private void EndDrag()
     {
@@ -341,6 +430,7 @@ public partial class CanvasView : Control
         {
             long t = Dev.DevStats.Start();
             var command = _brushTool.End();
+            bool createdDrawing = _brushTool.CreatedDrawing;
             // The preview is bit-identical to the committed result (see FastPathEquivalenceTests), so flush the
             // last dirty regions through it and skip re-compositing every touched tile on commit.
             RefreshStrokePreview();
@@ -350,8 +440,13 @@ public partial class CanvasView : Control
             if (command is not null)
             {
                 _skipTilesChanged = true;
-                try { _app.Execute(command); }
+                // A drawing made at pen-down for this stroke undoes together with it.
+                try { _app.Execute(command, mergeWithPrevious: createdDrawing); }
                 finally { _skipTilesChanged = false; }
+            }
+            else if (createdDrawing)
+            {
+                _app.History.Rollback(); // the stroke changed nothing: don't leave an empty drawing behind
             }
             Dev.DevStats.Stop("penUp.commit", t);
             OS.LowProcessorUsageMode = _lowProcessorBeforeStroke;
@@ -378,6 +473,9 @@ public partial class CanvasView : Control
                 _brushTool.Move(docPos, pressure, mm.Tilt);
                 Dev.DevStats.Stop("input.rasterize", t);
                 break;
+            case Drag.Pick:
+                _app.PickColor(Mathf.FloorToInt(docPos.X), Mathf.FloorToInt(docPos.Y));
+                break;
             case Drag.Pan:
                 PanBy(mm.Position - _lastMouse);
                 break;
@@ -398,16 +496,16 @@ public partial class CanvasView : Control
         if (what == NotificationFocusExit && _drag != Drag.None) EndDrag();
     }
 
-    public override void _UnhandledKeyInput(InputEvent @event)
+    // ---------------------------------------------------------------- view commands (bound in ActionRegistry)
+
+    /// <summary>Fits the canvas in the view and keeps it fitted on resize until the user moves the view.</summary>
+    public void ResetView()
     {
-        if (@event.IsActionPressed(Shortcuts.ViewFit, exactMatch: true))
-        {
-            _userMovedView = false;
-            FitToView();
-        }
-        else if (@event.IsActionPressed(Shortcuts.View100, exactMatch: true)) ZoomAt(Size / 2f, 1f);
-        else if (@event.IsActionPressed(Shortcuts.ViewResetRotation, exactMatch: true)) RotateAround(Size / 2f, -_rotation);
-        else return;
-        GetViewport().SetInputAsHandled();
+        _userMovedView = false;
+        FitToView();
     }
+
+    public void ZoomTo100() => ZoomAt(Size / 2f, 1f);
+
+    public void ResetRotation() => RotateAround(Size / 2f, -_rotation);
 }

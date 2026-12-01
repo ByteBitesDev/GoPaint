@@ -8,6 +8,11 @@ namespace Gopaint.App.Tools;
 /// Turns pointer events (already in document space) into a <see cref="StrokeSession"/> for the brush or eraser,
 /// and hands the finished stroke to the history.
 /// <para>
+/// On a frame where the layer shows nothing, pen-down first creates a drawing keyed at that frame (a history step,
+/// so the live preview sees it); the caller merges the stroke into that step, or rolls it back if the stroke
+/// changed nothing (see <see cref="CreatedDrawing"/>).
+/// </para>
+/// <para>
 /// Pen-down quirk: mouse-button events carry no pressure, so the press position is held back and emitted with
 /// the pressure of the first motion event; a tap with no motion uses full pressure.
 /// </para>
@@ -21,13 +26,21 @@ public sealed class BrushTool
     public BrushTool(AppState app) => _app = app;
 
     public bool IsStroking => _session is not null;
+    /// <summary>This stroke's pen-down created the drawing it paints on (the last history step).</summary>
+    public bool CreatedDrawing { get; private set; }
     public StrokePreview? Preview => _session?.Preview;
 
     /// <summary>Starts a stroke; returns false if there is nothing to paint on.</summary>
     public bool Begin(Vector2 docPos, bool penInverted)
     {
         if (_app.Document is not { } doc || _app.ActiveLayer is not { Visible: true } layer) return false;
-        if (layer.Track.CelAt(_app.CurrentFrame) is null) return false; // blank exposure: M4 adds "create drawing here"
+        _app.StopPlayback();
+        CreatedDrawing = false;
+        if (TrackEditCommand.DrawingForStroke(doc, layer, _app.CurrentFrame) is { } newDrawing)
+        {
+            _app.Execute(newDrawing);
+            CreatedDrawing = true;
+        }
         var mode = _app.Tool == ToolKind.Eraser || penInverted ? StrokeMode.Erase : StrokeMode.Paint;
         var brush = mode == StrokeMode.Erase ? _app.EraserBrush : _app.Brush;
         _session = new StrokeSession(doc, layer, _app.CurrentFrame, brush, mode);
@@ -62,6 +75,7 @@ public sealed class BrushTool
     public void Reset()
     {
         _session = null;
+        CreatedDrawing = false;
         _pendingStart = null;
     }
 
