@@ -8,34 +8,50 @@ public static class FrameCompositor
 {
     /// <summary>
     /// Composites every visible layer's exposed cel at <paramref name="frame"/> for one tile into
-    /// <paramref name="dst"/> (premultiplied, overwritten), honouring opacity, blend modes and clipping.
+    /// <paramref name="dst"/> (premultiplied, overwritten), honouring opacity, blend modes, clipping and groups.
     /// Pixels outside the canvas are left transparent.
     /// When <paramref name="preview"/> is given, its stroke is merged into its cel exactly as committing would.
     /// </summary>
     public static void CompositeTile(Document doc, int frame, TileCoord coord, Span<uint> dst, StrokePreview? preview = null)
     {
+        if (dst.Length < Tile.PixelCount) throw new ArgumentException("Destination too small.", nameof(dst));
         var scratch = t_scratch ??= new Scratch();
         var stack = FrameStack.Resolve(doc, frame);
-        var inputs = scratch.Inputs.Length >= stack.Length
-            ? scratch.Inputs
-            : scratch.Inputs = new CompositeLayer[Math.Max(16, stack.Length)];
-        for (int i = 0; i < stack.Length; i++)
+        SparseTileGrid? liveGrid = null;
+        uint[]? livePixels = null;
+        if (preview is not null)
         {
-            var entry = stack[i];
-            inputs[i] = entry.At(coord);
-            if (preview is null || entry.Grid is null || !ReferenceEquals(entry.Grid, preview.Cel.Grid)) continue;
-
             var mask = preview.Buffer.GetMask(coord);
-            if (mask.IsEmpty) continue;
-            var tile = entry.Grid.GetTile(coord);
-            StrokeMerge.Apply(tile is null ? default : tile.Pixels, mask, preview.StraightColor,
-                preview.Mode, entry.Layer.AlphaLock, scratch.Merged);
-            inputs[i] = inputs[i] with { Pixels = scratch.Merged };
+            if (!mask.IsEmpty)
+            {
+                var tile = preview.Cel.Grid.GetTile(coord);
+                StrokeMerge.Apply(tile is null ? default : tile.Pixels, mask, preview.StraightColor,
+                    preview.Mode, preview.Layer.AlphaLock, scratch.Merged);
+                liveGrid = preview.Cel.Grid;
+                livePixels = scratch.Merged;
+            }
         }
 
-        Compositor.CompositeTile(inputs.AsSpan(0, stack.Length), dst);
-        Array.Clear(inputs, 0, stack.Length); // don't keep tiles alive from the thread-static buffer
+        dst[..Tile.PixelCount].Clear();
+        StackCompositor.DrawRun(stack, 0, coord, dst, Compositor.FullTile, dstTransparent: true, liveGrid, livePixels);
         ClearOutsideCanvas(doc, coord, dst);
+    }
+
+    /// <summary>
+    /// Tiles whose pixels <paramref name="layer"/> contributes to at <paramref name="frame"/> — its exposed cel's
+    /// tiles, or for a group every member's. Changing the layer's visibility, opacity or blend mode can only change
+    /// the picture there (layers clipped to it are confined to them too).
+    /// </summary>
+    public static HashSet<TileCoord> TilesOf(Layer layer, int frame)
+    {
+        var tiles = new HashSet<TileCoord>();
+        void Add(Layer l)
+        {
+            if (l is RasterLayer r && r.Track.CelAt(frame) is { } cel) tiles.UnionWith(cel.Grid.Coords);
+            else if (l is GroupLayer g) foreach (var c in g.Children) Add(c);
+        }
+        Add(layer);
+        return tiles;
     }
 
     /// <summary>
@@ -54,7 +70,6 @@ public static class FrameCompositor
     private sealed class Scratch
     {
         public readonly uint[] Sample = new uint[Tile.PixelCount];
-        public CompositeLayer[] Inputs = new CompositeLayer[16];
         public readonly uint[] Merged = new uint[Tile.PixelCount];
     }
 

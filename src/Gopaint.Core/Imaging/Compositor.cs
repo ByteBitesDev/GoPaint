@@ -17,6 +17,17 @@ public enum BlendMode
     /// <summary>Linear Dodge.</summary>
     Add,
     Difference,
+    /// <summary>
+    /// Groups only (their default): the members blend straight into what is below the group instead of being
+    /// composited on their own first. Not a pixel blend: <see cref="Compositor.BlendRegion"/> refuses it.
+    /// </summary>
+    PassThrough,
+}
+
+public static class BlendModes
+{
+    /// <summary>The modes a raster layer (or an isolated group) can blend with — every mode but pass-through.</summary>
+    public static readonly BlendMode[] Pixel = Enum.GetValues<BlendMode>().Where(m => m != BlendMode.PassThrough).ToArray();
 }
 
 /// <summary>
@@ -127,6 +138,39 @@ public static class Compositor
             }
         }
     }
+
+    /// <summary>
+    /// Fades <paramref name="dst"/> (the backdrop) towards <paramref name="result"/> over a tile-local rectangle:
+    /// dst = dst + (result − dst)·f per premultiplied channel, f = opacity (× clip-mask alpha when
+    /// <paramref name="clipMask"/> is non-empty). How a pass-through group's opacity applies.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void LerpRegion(ReadOnlySpan<uint> result, Span<uint> dst, PixelRect local, uint opacity,
+        ReadOnlySpan<uint> clipMask = default)
+    {
+        bool clipped = !clipMask.IsEmpty;
+        for (int y = local.Y; y < local.Bottom; y++)
+        {
+            for (int i = y * Tile.Size + local.X, end = i + local.Width; i < end; i++)
+            {
+                uint r = result[i], d = dst[i];
+                if (r == d) continue;
+                uint f = clipped ? ClipFactor(opacity, clipMask[i]) : opacity;
+                if (f == 0) continue;
+                if (f == 255) { dst[i] = r; continue; }
+                uint a = Lerp(Rgba.A(d), Rgba.A(r), f);
+                dst[i] = Rgba.Pack(
+                    (byte)Math.Min(Lerp(Rgba.R(d), Rgba.R(r), f), a),
+                    (byte)Math.Min(Lerp(Rgba.G(d), Rgba.G(r), f), a),
+                    (byte)Math.Min(Lerp(Rgba.B(d), Rgba.B(r), f), a),
+                    (byte)a);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Lerp(uint from, uint to, uint f) =>
+        to >= from ? from + Rgba.Div255((to - from) * f) : from - Rgba.Div255((from - to) * f);
 
     /// <summary>Premultiplied source-over: dst = src·o + dst·(1 − srcA·o).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

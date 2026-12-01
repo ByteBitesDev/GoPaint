@@ -12,7 +12,7 @@ public sealed class DocumentSnapshot
 {
     internal sealed record CelSnap(int Id, (TileCoord Coord, Tile Tile)[] Tiles);
 
-    /// <summary>A layer; <see cref="Children"/> is for group layers (M6b) and null for raster layers.</summary>
+    /// <summary>A layer; <see cref="Children"/> holds a group's members (bottom first) and is null for raster layers.</summary>
     internal sealed record LayerSnap(int Id, string Kind, LayerProperties Properties, CelSnap[] Cels,
         KeyValuePair<int, CelId?>[] Keys, LayerSnap[]? Children);
 
@@ -43,6 +43,8 @@ public sealed class DocumentSnapshot
         RasterLayer r => new LayerSnap(r.Id.Value, "raster", r.Properties,
             r.Track.Library.Values.OrderBy(c => c.Id.Value).Select(CaptureCel).ToArray(),
             r.Track.Keys.ToArray(), null),
+        GroupLayer g => new LayerSnap(g.Id.Value, "group", g.Properties, Array.Empty<CelSnap>(),
+            Array.Empty<KeyValuePair<int, CelId?>>(), g.Children.Select(CaptureLayer).ToArray()),
         _ => throw new NotSupportedException($"Layer kind {layer.GetType().Name} can't be saved yet."),
     };
 

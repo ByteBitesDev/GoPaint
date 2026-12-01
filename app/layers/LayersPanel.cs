@@ -10,9 +10,11 @@ namespace Gopaint.App.Layers;
 
 /// <summary>
 /// Layers dock panel: active-layer name / blend mode / opacity on top, then a <see cref="Tree"/> with one row per
-/// layer (top layer first): visibility check, thumbnail + name, alpha-lock and clip checks. Ctrl/Shift-click
-/// multi-selects; the clicked row is the active layer tools paint on. Dragging rows moves the whole selection as a
-/// block. Every change goes through <see cref="AppState"/> as one command.
+/// layer (top layer first, group members nested under their group, which folds): visibility check, thumbnail +
+/// name, alpha-lock and clip checks. Ctrl/Shift-click multi-selects; the clicked row is the active layer (a group
+/// row selects the group, which tools don't paint on). Dragging rows moves the whole selection as a block: between
+/// rows, or onto a group row to put it on top inside that group. Every change goes through <see cref="AppState"/>
+/// as one command.
 /// <para>
 /// Thumbnails show each layer's drawing at the current frame. They are re-rendered lazily (a short timer after
 /// edits, frame changes, or the end of playback) so painting and playback never wait for them.
@@ -32,6 +34,8 @@ public partial class LayersPanel : PanelContainer
     private Label _opacityValue = null!, _message = null!;
     private Tree _tree = null!;
     private Button _merge = null!, _delete = null!;
+    private int _passThroughIndex;
+    private static readonly Color GroupRow = new(1f, 1f, 1f, 0.05f);
 
     private readonly Dictionary<Layer, TreeItem> _items = new();
     private readonly Dictionary<Layer, ImageTexture> _thumbs = new();
@@ -60,7 +64,8 @@ public partial class LayersPanel : PanelContainer
         var row = new HBoxContainer();
         _blend = new OptionButton { FocusMode = FocusModeEnum.None, TooltipText = "Blend mode", SizeFlagsHorizontal = SizeFlags.ExpandFill };
         foreach (var mode in Enum.GetValues<BlendMode>())
-            _blend.AddItem(mode == BlendMode.Add ? "Add (Linear Dodge)" : mode.ToString(), (int)mode);
+            _blend.AddItem(mode switch { BlendMode.Add => "Add (Linear Dodge)", BlendMode.PassThrough => "Pass through", _ => mode.ToString() }, (int)mode);
+        _passThroughIndex = _blend.GetItemIndex((int)BlendMode.PassThrough);
         _blend.ItemSelected += i => { if (!_syncing) _app.SetActiveBlendMode((BlendMode)_blend.GetItemId((int)i)); };
         row.AddChild(_blend);
         root.AddChild(row);
@@ -99,12 +104,17 @@ public partial class LayersPanel : PanelContainer
         _tree.CreateItem(); // hidden root
         _tree.MultiSelected += (_, _, _) => QueueSelectionSync();
         _tree.ItemEdited += OnItemEdited;
+        _tree.ItemCollapsed += item =>
+        {
+            if (!_syncing && LayerOf(item) is GroupLayer g) _app.SetCollapsed(g, item.Collapsed);
+        };
         _tree.SetDragForwarding(Callable.From<Vector2, Variant>(GetDragData), Callable.From<Vector2, Variant, bool>(CanDrop),
             Callable.From<Vector2, Variant>(Drop));
         root.AddChild(_tree);
 
         var buttons = new HBoxContainer();
         buttons.AddChild(MakeButton("+", "New layer  (Ctrl+Shift+N)", _app.AddLayer));
+        buttons.AddChild(MakeButton("Group", "Put the selected layers in a new group  (Ctrl+G)\nUngroup: Ctrl+Shift+G", _app.GroupSelected));
         buttons.AddChild(MakeButton("Dup", "Duplicate selected layers  (Ctrl+J)", _app.DuplicateSelected));
         _merge = MakeButton("Merge", "", OnMergePressed);
         buttons.AddChild(_merge);
@@ -170,7 +180,7 @@ public partial class LayersPanel : PanelContainer
 
     private void MarkAllThumbsDirty()
     {
-        if (_app.Document is { } doc) foreach (var l in doc.Layers) MarkThumbDirty(l);
+        if (_app.Document is { } doc) foreach (var l in doc.AllLayers) MarkThumbDirty(l);
     }
 
     private void MarkThumbDirty(Layer layer)
@@ -194,7 +204,7 @@ public partial class LayersPanel : PanelContainer
         }
         long t = Dev.DevStats.Start();
         foreach (var layer in _dirtyThumbs)
-            if (doc.IndexOf(layer) >= 0 && _items.TryGetValue(layer, out var item))
+            if (layer is RasterLayer && doc.Contains(layer) && _items.TryGetValue(layer, out var item))
                 item.SetIcon(ColName, RenderThumb(doc, layer));
         _dirtyThumbs.Clear();
         Dev.DevStats.Stop("layers.thumbs", t);
@@ -241,6 +251,7 @@ public partial class LayersPanel : PanelContainer
             if (active is not null)
             {
                 if (!_name.HasFocus()) _name.Text = active.Name;
+                _blend.SetItemDisabled(_passThroughIndex, active is not GroupLayer);
                 _blend.Select(_blend.GetItemIndex((int)active.BlendMode));
                 if (!_opacityDragging) _opacity.SetValueNoSignal(Math.Round(active.Opacity * 100f));
                 _opacityValue.Text = $"{active.Opacity * 100f:0}%";
@@ -259,7 +270,7 @@ public partial class LayersPanel : PanelContainer
             }
 
             if (doc is null) return;
-            string key = string.Join(",", doc.Layers.Select(l => l.Id.Value));
+            string key = StructureKey(doc.Layers);
             if (key != _structureKey)
             {
                 _structureKey = key;
@@ -278,16 +289,25 @@ public partial class LayersPanel : PanelContainer
         if (_dirtyThumbs.Count > 0 && !_thumbTimerPending) MarkThumbDirty(_dirtyThumbs.First());
     }
 
+    /// <summary>Ids in tree shape, e.g. "1,4[2,3]" — the tree is rebuilt only when this changes.</summary>
+    private static string StructureKey(IReadOnlyList<Layer> layers) =>
+        string.Join(",", layers.Select(l => l is GroupLayer g ? $"{g.Id.Value}[{StructureKey(g.Children)}]" : l.Id.Value.ToString()));
+
     private void RebuildItems(Document doc)
     {
         var root = _tree.GetRoot();
         foreach (var child in root.GetChildren()) child.Free(); // TreeItems aren't ref-counted: removing alone leaks them
         _items.Clear();
-        foreach (var gone in _thumbs.Keys.Where(l => doc.IndexOf(l) < 0).ToList()) _thumbs.Remove(gone);
-        for (int i = doc.Layers.Count - 1; i >= 0; i--)
+        foreach (var gone in _thumbs.Keys.Where(l => !doc.Contains(l)).ToList()) _thumbs.Remove(gone);
+        AddItems(root, doc.Layers);
+    }
+
+    private void AddItems(TreeItem parent, IReadOnlyList<Layer> layers)
+    {
+        for (int i = layers.Count - 1; i >= 0; i--) // rows are top first
         {
-            var layer = doc.Layers[i];
-            var item = _tree.CreateItem(root);
+            var layer = layers[i];
+            var item = _tree.CreateItem(parent);
             item.SetMetadata(ColName, layer.Id.Value);
             foreach (int c in new[] { ColVisible, ColAlpha, ColClip })
             {
@@ -295,11 +315,20 @@ public partial class LayersPanel : PanelContainer
                 item.SetEditable(c, true);
             }
             item.SetTooltipText(ColVisible, "Visible");
-            item.SetTooltipText(ColAlpha, "Alpha lock: paint only where pixels exist  ( / )");
             item.SetTooltipText(ColClip, "Clip to the layer below  (Ctrl+Alt+G)");
+            _items[layer] = item;
+            if (layer is GroupLayer group)
+            {
+                item.SetCellMode(ColAlpha, TreeItem.TreeCellMode.String); // groups have no alpha lock
+                item.SetEditable(ColAlpha, false);
+                for (int c = 0; c < _tree.Columns; c++) item.SetCustomBgColor(c, GroupRow);
+                AddItems(item, group.Children);
+                item.Collapsed = _app.IsCollapsed(group);
+                continue;
+            }
+            item.SetTooltipText(ColAlpha, "Alpha lock: paint only where pixels exist  ( / )");
             item.SetIconMaxWidth(ColName, ThumbMaxW);
             if (_thumbs.TryGetValue(layer, out var tex)) item.SetIcon(ColName, tex);
-            _items[layer] = item;
             _dirtyThumbs.Add(layer);
         }
     }
@@ -307,17 +336,23 @@ public partial class LayersPanel : PanelContainer
     private void UpdateItem(Layer layer, TreeItem item)
     {
         item.SetChecked(ColVisible, layer.Visible);
-        item.SetChecked(ColAlpha, layer.AlphaLock);
+        if (layer is GroupLayer group)
+        {
+            if (item.Collapsed != _app.IsCollapsed(group)) item.Collapsed = _app.IsCollapsed(group);
+        }
+        else item.SetChecked(ColAlpha, layer.AlphaLock);
         item.SetChecked(ColClip, layer.ClipToBelow);
         var text = new StringBuilder();
         if (layer.ClipToBelow) text.Append("↳ ");
+        if (layer is GroupLayer) text.Append("▣ ");
         text.Append(layer.Name);
         var detail = new List<string>();
-        if (layer.BlendMode != BlendMode.Normal) detail.Add(layer.BlendMode.ToString());
+        var defaultMode = layer is GroupLayer ? BlendMode.PassThrough : BlendMode.Normal;
+        if (layer.BlendMode != defaultMode) detail.Add(layer.BlendMode.ToString());
         if (layer.Opacity < 1f) detail.Add($"{layer.Opacity * 100f:0}%");
         if (detail.Count > 0) text.Append("  ·  ").Append(string.Join(" ", detail));
         item.SetText(ColName, text.ToString());
-        item.SetCustomColor(ColName, layer.Visible ? new Color(0.9f, 0.9f, 0.92f) : DimText);
+        item.SetCustomColor(ColName, layer.IsVisibleInTree ? new Color(0.9f, 0.9f, 0.92f) : DimText);
         item.SetTooltipText(ColName, ReferenceEquals(layer, _app.ActiveLayer) ? $"{layer.Name} (active)" : layer.Name);
     }
 
@@ -342,8 +377,8 @@ public partial class LayersPanel : PanelContainer
         var selected = new List<Layer>();
         for (var it = _tree.GetNextSelected(null); it is not null; it = _tree.GetNextSelected(it))
             if (LayerOf(it) is { } l && !selected.Contains(l)) selected.Add(l);
-        var cursor = LayerOf(_tree.GetSelected()) as RasterLayer;
-        var active = cursor is not null && selected.Contains(cursor) ? cursor : selected.OfType<RasterLayer>().LastOrDefault();
+        var cursor = LayerOf(_tree.GetSelected());
+        var active = cursor is not null && selected.Contains(cursor) ? cursor : selected.LastOrDefault();
         if (active is null) { Refresh(); return; } // never leave nothing selected: re-show the app's selection
         _app.SetSelection(selected, active);
         Refresh();
@@ -405,16 +440,19 @@ public partial class LayersPanel : PanelContainer
         MergeDownBlocker.BottomLayer => "nothing below to merge into",
         MergeDownBlocker.Hidden => "a layer involved is hidden",
         MergeDownBlocker.LowerClipped => "a clipped layer would be merged under an unclipped one",
-        MergeDownBlocker.NotRaster => "only raster layers can be merged",
+        MergeDownBlocker.NotRaster => "only raster layers can be merged (not groups)",
+        MergeDownBlocker.DifferentGroups => "the layers are in different groups",
         _ => b.ToString(),
     };
 
     // ---------------------------------------------------------------- drag-reorder
 
+    private enum DropKind { Above, Below, Into }
+
     private Variant GetDragData(Vector2 at)
     {
         if (_app.IsStroking || LayerOf(_tree.GetItemAtPosition(at)) is not { } layer) return default;
-        if (!_app.SelectedLayers.Contains(layer) && layer is RasterLayer r) _app.SetActiveLayer(r);
+        if (!_app.SelectedLayers.Contains(layer)) _app.SetActiveLayer(layer);
         var dragged = _app.SelectedLayers.ToList();
         var preview = new Label { Text = dragged.Count == 1 ? dragged[0].Name : $"{dragged.Count} layers" };
         SetDragPreview(preview);
@@ -430,19 +468,28 @@ public partial class LayersPanel : PanelContainer
 
     private void Drop(Vector2 at, Variant data)
     {
-        if (DropTarget(at, data) is { } target) _app.MoveSelectedNextTo(target.Anchor, target.Above);
+        if (DropTarget(at, data) is { } target)
+        {
+            if (target.Kind == DropKind.Into) _app.MoveSelectedInto((GroupLayer)target.Anchor);
+            else _app.MoveSelectedNextTo(target.Anchor, target.Kind == DropKind.Above);
+        }
         _tree.DropModeFlags = 0;
     }
 
-    private (Layer Anchor, bool Above)? DropTarget(Vector2 at, Variant data)
+    private (Layer Anchor, DropKind Kind)? DropTarget(Vector2 at, Variant data)
     {
         if (_app.IsStroking || data.VariantType != Variant.Type.Dictionary) return null;
         var dict = data.AsGodotDictionary();
         if (!dict.TryGetValue("kind", out var kind) || kind.AsString() != DragKind) return null;
-        if (LayerOf(_tree.GetItemAtPosition(at)) is not { } anchor || _app.SelectedLayers.Contains(anchor)) return null;
+        var item = _tree.GetItemAtPosition(at);
+        if (LayerOf(item) is not { } anchor || _app.MovesWithSelection(anchor)) return null;
+        // Group rows also take drops onto their middle ("into"); the flags are read per hovered row.
+        _tree.DropModeFlags = (int)Tree.DropModeFlagsEnum.Inbetween | (anchor is GroupLayer ? (int)Tree.DropModeFlagsEnum.OnItem : 0);
         int section = _tree.GetDropSectionAtPosition(at);
+        if (anchor is GroupLayer group && (section == 0 || (section == 1 && !item!.Collapsed && group.Children.Count > 0)))
+            return (group, DropKind.Into); // below an unfolded group's row is the top of its members
         if (section is not (-1 or 1)) return null;
-        return (anchor, section < 0); // rows are top-first: dropping above a row = higher in the stack
+        return (anchor, section < 0 ? DropKind.Above : DropKind.Below); // rows are top-first: above a row = higher in the stack
     }
 
     // Panels are reparented when docked elsewhere: unsubscribe only when actually freed, not on every tree exit.

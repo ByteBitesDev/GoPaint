@@ -4,18 +4,22 @@ using Gopaint.Core.Imaging;
 namespace Gopaint.Core.Model;
 
 /// <summary>
-/// Inserts a layer. The layer object is created once, when the command is built, so redo puts back the very
-/// same object and other commands holding it (strokes on it) stay valid.
+/// Inserts a layer (a group with everything in it) at a position in a group or at the top level. The layer object
+/// is created once, when the command is built, so redo puts back the very same object and other commands holding it
+/// (strokes on it) stay valid.
 /// </summary>
 public sealed class AddLayerCommand : ICommand
 {
     private readonly Document _doc;
+    private readonly GroupLayer? _parent;
     private readonly int _index;
 
-    private AddLayerCommand(Document doc, int index, Layer layer, string name)
+    private AddLayerCommand(Document doc, GroupLayer? parent, int index, Layer layer, string name)
     {
-        if (index < 0 || index > doc.Layers.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        if (parent is not null && !doc.Contains(parent)) throw new ArgumentException("Group is not in the document.", nameof(parent));
+        if (index < 0 || index > doc.ChildrenOf(parent).Count) throw new ArgumentOutOfRangeException(nameof(index));
         _doc = doc;
+        _parent = parent;
         _index = index;
         Layer = layer;
         Name = name;
@@ -26,11 +30,15 @@ public sealed class AddLayerCommand : ICommand
     public Layer Layer { get; }
 
     /// <summary>
-    /// A new raster layer at stack position <paramref name="index"/> holding an image, keyed at <paramref name="frame"/>
+    /// A new raster layer at <paramref name="index"/> of the top level holding an image, keyed at <paramref name="frame"/>
     /// (earlier frames show nothing). <paramref name="straightPixels"/> is a <paramref name="width"/> × <paramref name="height"/>
     /// straight-alpha RGBA image; it is centred on the canvas and cropped to it.
     /// </summary>
     public static AddLayerCommand FromImage(Document doc, int index, string name, ReadOnlySpan<uint> straightPixels,
+        int width, int height, int frame) => FromImage(doc, null, index, name, straightPixels, width, height, frame);
+
+    /// <summary>Like the top-level <c>FromImage</c>, inside <paramref name="parent"/> (null = top level).</summary>
+    public static AddLayerCommand FromImage(Document doc, GroupLayer? parent, int index, string name, ReadOnlySpan<uint> straightPixels,
         int width, int height, int frame)
     {
         if (width <= 0 || height <= 0 || straightPixels.Length < width * height) throw new ArgumentException("Bad image size.", nameof(straightPixels));
@@ -50,58 +58,93 @@ public sealed class AddLayerCommand : ICommand
         var cel = new RasterCel(doc.NewCelId(), grid);
         layer.Track.AddCel(cel);
         layer.Track.SetKey(Math.Max(0, frame), cel.Id);
-        return new AddLayerCommand(doc, index, layer, "Import image");
+        return new AddLayerCommand(doc, parent, index, layer, "Import image");
     }
 
-    /// <summary>A new empty raster layer at stack position <paramref name="index"/>, with a drawing on frame 0.</summary>
-    public static AddLayerCommand NewRaster(Document doc, int index, string name)
+    /// <summary>A new empty raster layer at <paramref name="index"/> of the top level, with a drawing on frame 0.</summary>
+    public static AddLayerCommand NewRaster(Document doc, int index, string name) => NewRaster(doc, null, index, name);
+
+    /// <summary>A new empty raster layer at <paramref name="index"/> of <paramref name="parent"/> (null = top level), with a drawing on frame 0.</summary>
+    public static AddLayerCommand NewRaster(Document doc, GroupLayer? parent, int index, string name)
     {
         var layer = new RasterLayer(doc.NewLayerId(), name);
         var cel = new RasterCel(doc.NewCelId(), new SparseTileGrid());
         layer.Track.AddCel(cel);
         layer.Track.SetKey(0, cel.Id);
-        return new AddLayerCommand(doc, index, layer, "New layer");
+        return new AddLayerCommand(doc, parent, index, layer, "New layer");
     }
 
+    /// <summary>A new empty pass-through group at <paramref name="index"/> of <paramref name="parent"/> (null = top level).</summary>
+    public static AddLayerCommand NewGroup(Document doc, GroupLayer? parent, int index, string name) =>
+        new(doc, parent, index, new GroupLayer(doc.NewLayerId(), name), "New group");
+
     /// <summary>
-    /// A copy of <paramref name="source"/> placed directly above it: same settings, keys and drawings. Each cel
-    /// gets a new id but shares its tiles copy-on-write, so duplicating costs no pixel memory.
+    /// A copy of <paramref name="source"/> placed directly above it: same settings, keys and drawings — for a group,
+    /// a copy of everything in it. Each cel gets a new id but shares its tiles copy-on-write, so duplicating costs
+    /// no pixel memory.
     /// </summary>
-    public static AddLayerCommand Duplicate(Document doc, RasterLayer source)
+    public static AddLayerCommand Duplicate(Document doc, Layer source)
     {
         int index = doc.IndexOf(source);
         if (index < 0) throw new ArgumentException("Layer is not in the document.", nameof(source));
-        var copy = new RasterLayer(doc.NewLayerId(), source.Name + " copy");
-        copy.Apply(source.Properties with { Name = copy.Name });
-        var ids = new Dictionary<CelId, CelId>();
-        foreach (var (id, cel) in source.Track.Library)
+        var copy = Copy(doc, source, source.Name + " copy");
+        return new AddLayerCommand(doc, source.Parent, index + 1, copy, source is GroupLayer ? "Duplicate group" : "Duplicate layer");
+    }
+
+    private static Layer Copy(Document doc, Layer source, string name)
+    {
+        switch (source)
         {
-            var clone = new RasterCel(doc.NewCelId(), cel.Grid.Clone());
-            copy.Track.AddCel(clone);
-            ids[id] = clone.Id;
+            case RasterLayer raster:
+            {
+                var copy = new RasterLayer(doc.NewLayerId(), name);
+                copy.Apply(raster.Properties with { Name = name });
+                var ids = new Dictionary<CelId, CelId>();
+                foreach (var (id, cel) in raster.Track.Library)
+                {
+                    var clone = new RasterCel(doc.NewCelId(), cel.Grid.Clone());
+                    copy.Track.AddCel(clone);
+                    ids[id] = clone.Id;
+                }
+                foreach (var (frame, celId) in raster.Track.Keys)
+                    copy.Track.SetKey(frame, celId is { } c ? ids[c] : null);
+                return copy;
+            }
+            case GroupLayer group:
+            {
+                var copy = new GroupLayer(doc.NewLayerId(), name);
+                copy.Apply(group.Properties with { Name = name });
+                foreach (var child in group.Children)
+                {
+                    var c = Copy(doc, child, child.Name);
+                    copy.ChildList.Add(c);
+                    c.Parent = copy;
+                }
+                return copy;
+            }
+            default:
+                throw new NotSupportedException($"Can't duplicate a {source.GetType().Name}.");
         }
-        foreach (var (frame, celId) in source.Track.Keys)
-            copy.Track.SetKey(frame, celId is { } c ? ids[c] : null);
-        return new AddLayerCommand(doc, index + 1, copy, "Duplicate layer");
     }
 
     public void Do()
     {
-        _doc.InsertLayer(_index, Layer);
+        _doc.InsertLayer(_parent, _index, Layer);
         _doc.RaiseLayersChanged(Layer, LayerChangeKind.Structure);
     }
 
     public void Undo()
     {
-        _doc.RemoveLayerAt(_index);
+        _doc.RemoveLayer(_parent, _index);
         _doc.RaiseLayersChanged(Layer, LayerChangeKind.Structure);
     }
 }
 
-/// <summary>Removes a layer; undo puts the same object back at the same position.</summary>
+/// <summary>Removes a layer (a group with everything in it); undo puts the same object back at the same position.</summary>
 public sealed class RemoveLayerCommand : ICommand
 {
     private readonly Document _doc;
+    private GroupLayer? _parent;
     private int _index = -1;
 
     public RemoveLayerCommand(Document doc, Layer layer)
@@ -111,38 +154,66 @@ public sealed class RemoveLayerCommand : ICommand
         Layer = layer;
     }
 
-    public string Name => "Delete layer";
+    public string Name => Layer is GroupLayer ? "Delete group" : "Delete layer";
     public long MemoryBytes => 0; // the tiles were already counted by the strokes that made them
     public Layer Layer { get; }
 
     public void Do()
     {
+        _parent = Layer.Parent;
         _index = _doc.IndexOf(Layer);
-        _doc.RemoveLayerAt(_index);
+        _doc.RemoveLayer(_parent, _index);
         _doc.RaiseLayersChanged(Layer, LayerChangeKind.Structure);
     }
 
     public void Undo()
     {
-        _doc.InsertLayer(_index, Layer);
+        _doc.InsertLayer(_parent, _index, Layer);
         _doc.RaiseLayersChanged(Layer, LayerChangeKind.Structure);
     }
 }
 
-/// <summary>Moves a layer to another stack position (0 = bottom).</summary>
+/// <summary>
+/// Moves a layer to another position: within its group, or into another group / the top level.
+/// <c>toIndex</c> is its index in the destination list once it is there (0 = bottom).
+/// </summary>
 public sealed class MoveLayerCommand : ICommand
 {
     private readonly Document _doc;
+    private readonly GroupLayer? _toParent;
     private readonly int _to;
+    private GroupLayer? _fromParent;
     private int _from = -1;
 
-    public MoveLayerCommand(Document doc, Layer layer, int toIndex)
+    /// <summary>Moves <paramref name="layer"/> to <paramref name="toIndex"/> within its own group (or the top level).</summary>
+    public MoveLayerCommand(Document doc, Layer layer, int toIndex) : this(doc, layer, layer.Parent, toIndex) { }
+
+    public MoveLayerCommand(Document doc, Layer layer, GroupLayer? toParent, int toIndex)
     {
         if (doc.IndexOf(layer) < 0) throw new ArgumentException("Layer is not in the document.", nameof(layer));
-        if (toIndex < 0 || toIndex >= doc.Layers.Count) throw new ArgumentOutOfRangeException(nameof(toIndex));
+        if (!doc.CanContain(toParent, layer)) throw new ArgumentException("A layer can't go into itself or a group inside it.", nameof(toParent));
+        int count = doc.ChildrenOf(toParent).Count - (ReferenceEquals(toParent, layer.Parent) ? 1 : 0);
+        if (toIndex < 0 || toIndex > count) throw new ArgumentOutOfRangeException(nameof(toIndex));
         _doc = doc;
         Layer = layer;
+        _toParent = toParent;
         _to = toIndex;
+    }
+
+    /// <summary>
+    /// The move that puts <paramref name="layer"/> just below what is now at <paramref name="slot"/> of
+    /// <paramref name="parent"/> (slot = Count: on top), or null when it is already there.
+    /// </summary>
+    public static MoveLayerCommand? ToSlot(Document doc, Layer layer, GroupLayer? parent, int slot)
+    {
+        int to = slot;
+        if (ReferenceEquals(parent, layer.Parent))
+        {
+            int from = doc.IndexOf(layer);
+            if (from < slot) to--;
+            if (to == from) return null;
+        }
+        return new MoveLayerCommand(doc, layer, parent, to);
     }
 
     public string Name => "Move layer";
@@ -151,14 +222,17 @@ public sealed class MoveLayerCommand : ICommand
 
     public void Do()
     {
+        _fromParent = Layer.Parent;
         _from = _doc.IndexOf(Layer);
-        _doc.MoveLayer(_from, _to);
+        _doc.RemoveLayer(_fromParent, _from);
+        _doc.InsertLayer(_toParent, _to, Layer);
         _doc.RaiseLayersChanged(Layer, LayerChangeKind.Structure);
     }
 
     public void Undo()
     {
-        _doc.MoveLayer(_to, _from);
+        _doc.RemoveLayer(_toParent, _to);
+        _doc.InsertLayer(_fromParent, _from, Layer);
         _doc.RaiseLayersChanged(Layer, LayerChangeKind.Structure);
     }
 }
@@ -179,7 +253,7 @@ public sealed class SetLayerPropertiesCommand : IMergeableCommand
         _doc = doc;
         Layer = layer;
         _before = layer.Properties;
-        _after = after with { Opacity = Math.Clamp(after.Opacity, 0f, 1f) };
+        _after = layer.Sanitize(after);
         Name = DescribeChange(_before, _after);
     }
 

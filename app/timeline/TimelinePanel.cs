@@ -171,7 +171,7 @@ public partial class TimelinePanel : PanelContainer
         _frameLabel.Text = doc is null ? "—" : $"Frame {_app.CurrentFrame + 1} / {doc.FrameCount}";
 
         // What the drawing buttons can do on this frame of the active layer.
-        var layer = _app.ActiveLayer;
+        var layer = _app.ActiveRaster;
         int frame = _app.CurrentFrame;
         bool hasDoc = doc is not null && layer is not null;
         _duplicate.Disabled = !hasDoc || layer!.Track.CelAt(frame) is null;

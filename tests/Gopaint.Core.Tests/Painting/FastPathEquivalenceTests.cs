@@ -71,13 +71,100 @@ public class FastPathEquivalenceTests
                 above.ClipToBelow = true; ink.Visible = false;
                 break;
             case "every-mode":
-                foreach (var m in Enum.GetValues<BlendMode>())
+                foreach (var m in BlendModes.Pixel)
                 {
                     ink.BlendMode = m;
-                    above.BlendMode = (BlendMode)(((int)m + 3) % Enum.GetValues<BlendMode>().Length);
+                    above.BlendMode = (BlendMode)(((int)m + 3) % BlendModes.Pixel.Length);
                     AssertPreviewMatchesCommit(LayeredDocLike(doc, out var ink2), ink2, StrokeMode.Paint, false);
                 }
                 return;
+        }
+        AssertPreviewMatchesCommit(doc, ink, StrokeMode.Paint, false);
+    }
+
+    /// <summary>
+    /// Paper, Below, Group[GBelow, (Inner[) Ink, GAbove (])], Above — the active Ink inside one or two groups.
+    /// </summary>
+    private static Document GroupedDoc(bool nested, out RasterLayer ink)
+    {
+        const int w = 700, h = 400;
+        var b = new DocumentBuilder(w, h)
+            .AddRasterLayer("Paper", 1f, Fill(w, h, (_, _) => Rgba.Pack(250, 248, 240, 255)))
+            .AddRasterLayer("Below", 0.6f, Fill(w, h, (x, y) => (x / 37 + y / 23) % 3 == 0 ? Rgba.Pack(200, 50, 30, 180) : 0))
+            .BeginGroup("Group")
+            .AddRasterLayer("GBelow", 0.8f, Fill(w, h, (x, y) => (x / 29 + y / 41) % 4 == 1 ? Rgba.Pack(40, 200, 120, 220) : 0));
+        if (nested) b.BeginGroup("Inner", BlendMode.Overlay, 0.7f);
+        b.AddRasterLayer("Ink")
+            .AddRasterLayer("GAbove", 0.5f, Fill(w, h, (x, y) => (x * 3 + y) % 53 < 11 ? Rgba.Pack(230, 200, 20, 255) : 0));
+        if (nested) b.EndGroup();
+        var doc = b.EndGroup()
+            .AddRasterLayer("Above", 0.45f, Fill(w, h, (x, y) => (x + y) % 61 < 9 ? Rgba.Pack(20, 90, 220, 200) : 0))
+            .Build();
+        ink = (RasterLayer)doc.AllLayers.Single(l => l.Name == "Ink");
+        return doc;
+    }
+
+    /// <summary>Group setups (M6b): the active layer inside groups, groups above it, clipping to and from groups.</summary>
+    public static TheoryData<string> GroupSetups() => new()
+    {
+        "pass-through", "pass-through-faded", "isolated", "nested", "nested-faded", "clipped-group", "clipped-group-faded",
+        "ink-is-base", "ink-clipped-in-group", "group-is-base", "group-is-base-isolated", "hidden-group", "group-above-is-base",
+        "zero-opacity-group",
+    };
+
+    [Theory]
+    [MemberData(nameof(GroupSetups))]
+    public void IncrementalPreview_MatchesCommit_WithGroups(string setup)
+    {
+        var doc = GroupedDoc(setup.StartsWith("nested"), out var ink);
+        Layer L(string name) => doc.AllLayers.Single(l => l.Name == name);
+        switch (setup)
+        {
+            case "pass-through":
+                ink.BlendMode = BlendMode.Multiply; L("GAbove").BlendMode = BlendMode.Screen;
+                break;
+            case "pass-through-faded":
+                L("Group").Opacity = 0.6f; ink.BlendMode = BlendMode.Overlay;
+                break;
+            case "isolated":
+                L("Group").BlendMode = BlendMode.Multiply; L("Group").Opacity = 0.8f; ink.BlendMode = BlendMode.Screen;
+                break;
+            case "nested":
+                break;
+            case "nested-faded":
+                L("Group").Opacity = 0.7f; L("Inner").BlendMode = BlendMode.PassThrough; L("Inner").Opacity = 0.5f;
+                break;
+            case "clipped-group":           // Group clipped to Below
+                L("Group").ClipToBelow = true;
+                break;
+            case "clipped-group-faded":
+                L("Group").ClipToBelow = true; L("Group").Opacity = 0.65f;
+                break;
+            case "ink-is-base":             // GAbove clipped to the ink being painted
+                L("GAbove").ClipToBelow = true; L("GAbove").BlendMode = BlendMode.Difference;
+                break;
+            case "ink-clipped-in-group":    // Ink and GAbove clip to GBelow
+                ink.ClipToBelow = true; L("GAbove").ClipToBelow = true;
+                break;
+            case "group-is-base":           // Above clipped to the group holding the ink: the exact (slow) path
+                L("Above").ClipToBelow = true;
+                break;
+            case "group-is-base-isolated":
+                L("Above").ClipToBelow = true; L("Group").BlendMode = BlendMode.Normal; L("Group").Opacity = 0.5f;
+                break;
+            case "hidden-group":
+                L("Group").Visible = false;
+                break;
+            case "group-above-is-base":     // Ink at the top level, under a group that a layer clips to
+            {
+                var history = new Gopaint.Core.History.CommandHistory();
+                history.Execute(MultiLayerEdits.MoveBlockTo(doc, new[] { (Layer)ink }, null, 2)!); // Paper, Below, Ink, Group, Above
+                L("Above").ClipToBelow = true; L("Group").BlendMode = BlendMode.Lighten;
+                break;
+            }
+            case "zero-opacity-group":
+                L("Group").Opacity = 0f;
+                break;
         }
         AssertPreviewMatchesCommit(doc, ink, StrokeMode.Paint, false);
     }

@@ -159,7 +159,7 @@ public partial class CanvasView : Control
 
     /// <summary>
     /// Layer edits: appearance changes (visibility, opacity, blend mode) can only alter pixels under the layer's
-    /// own tiles — layers clipped to it are confined to those tiles too — while structural changes
+    /// own tiles (a group's: its members') — layers clipped to it are confined to those tiles too — while structural changes
     /// (add / remove / move / clip) can alter anything, so every canvas tile is re-composited.
     /// </summary>
     private void OnLayersChanged(LayersChangedEventArgs e)
@@ -168,8 +168,7 @@ public partial class CanvasView : Control
         long t = Dev.DevStats.Start();
         if (e.Kind == LayerChangeKind.Appearance)
         {
-            if (e.Layer is RasterLayer raster && raster.Track.CelAt(_app.CurrentFrame) is { } cel)
-                _tiles!.RefreshMany(_document, _app.CurrentFrame, cel.Grid.Coords);
+            _tiles!.RefreshMany(_document, _app.CurrentFrame, FrameCompositor.TilesOf(e.Layer, _app.CurrentFrame));
         }
         else
         {
@@ -220,9 +219,9 @@ public partial class CanvasView : Control
     private void RefreshOnion()
     {
         if (_onion is null || _document is null) return;
-        bool show = _app.OnionEnabled && !_app.IsPlaying && _app.ActiveLayer is { Visible: true };
+        bool show = _app.OnionEnabled && !_app.IsPlaying && _app.ActiveRaster is { IsVisibleInTree: true };
         var cels = show
-            ? OnionSkin.Neighbours(_app.ActiveLayer!.Track, _app.CurrentFrame, _app.OnionBack, _app.OnionForward, _document.FrameCount)
+            ? OnionSkin.Neighbours(_app.ActiveRaster!.Track, _app.CurrentFrame, _app.OnionBack, _app.OnionForward, _document.FrameCount)
             : new List<OnionCel>();
         _onion.Show(_document, cels);
     }

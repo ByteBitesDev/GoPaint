@@ -48,7 +48,7 @@ public class BlendModeTests
     public static TheoryData<BlendMode> AllModes()
     {
         var data = new TheoryData<BlendMode>();
-        foreach (var m in Enum.GetValues<BlendMode>()) data.Add(m);
+        foreach (var m in BlendModes.Pixel) data.Add(m);
         return data;
     }
 

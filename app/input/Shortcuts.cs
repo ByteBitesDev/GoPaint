@@ -44,6 +44,9 @@ public static class Shortcuts
     public static readonly StringName LayerMoveDown = "gp_layer_move_down";
     public static readonly StringName LayerMergeDown = "gp_merge_down";
     public static readonly StringName LayerMergeSelected = "gp_merge_selected";
+    public static readonly StringName LayerNewGroup = "gp_layer_new_group";
+    public static readonly StringName LayerGroup = "gp_layer_group";
+    public static readonly StringName LayerUngroup = "gp_layer_ungroup";
     public static readonly StringName FramePrev = "gp_frame_prev";
     public static readonly StringName FrameNext = "gp_frame_next";
     public static readonly StringName KeyPrev = "gp_key_prev";
@@ -98,6 +101,9 @@ public static class Shortcuts
         [LayerMoveDown] = new[] { Key(Godot.Key.Bracketleft, ctrl: true) },
         [LayerMergeDown] = new[] { Key(Godot.Key.E, ctrl: true) }, // plain E is the eraser; exactMatch keeps them apart
         [LayerMergeSelected] = new[] { Key(Godot.Key.E, ctrl: true, alt: true) },
+        [LayerNewGroup] = new InputEvent[0],
+        [LayerGroup] = new[] { Key(Godot.Key.G, ctrl: true) },
+        [LayerUngroup] = new[] { Key(Godot.Key.G, ctrl: true, shift: true) },
         // Timeline. Space stays pan, so playback is Enter.
         [FramePrev] = new[] { Key(Godot.Key.Comma) },
         [FrameNext] = new[] { Key(Godot.Key.Period) },

@@ -9,7 +9,7 @@ public readonly record struct LayerId(int Value);
 public readonly record struct LayerProperties(
     string Name, bool Visible, float Opacity, BlendMode BlendMode, bool AlphaLock, bool ClipToBelow);
 
-/// <summary>Base for all layer kinds. Raster now; vector and group layers (Tier 2) derive from this.</summary>
+/// <summary>Base for all layer kinds: raster and group now; vector layers (Tier 2) derive from this too.</summary>
 public abstract class Layer
 {
     protected Layer(LayerId id, string name)
@@ -23,21 +23,59 @@ public abstract class Layer
     public bool Visible { get; internal set; } = true;
     public float Opacity { get; internal set; } = 1f;
     public BlendMode BlendMode { get; internal set; } = BlendMode.Normal;
-    /// <summary>Painting only affects already non-transparent pixels.</summary>
+    /// <summary>Painting only affects already non-transparent pixels. Always false for groups.</summary>
     public bool AlphaLock { get; internal set; }
     /// <summary>
-    /// Clipped to the alpha of the nearest non-clipping layer below (its base); hiding the base hides it too.
-    /// The layer's own opacity and blend mode still apply against everything below.
+    /// Clipped to the alpha of the nearest non-clipping layer below it <b>in the same group</b> (its base); hiding
+    /// the base hides it too. The layer's own opacity and blend mode still apply against everything below.
     /// </summary>
     public bool ClipToBelow { get; internal set; }
 
+    /// <summary>The group this layer is in, or null at the top level. Kept when the layer is removed, so undo can put it back.</summary>
+    public GroupLayer? Parent { get; internal set; }
+
+    /// <summary>Visible, and so is every group it is in.</summary>
+    public bool IsVisibleInTree
+    {
+        get
+        {
+            for (Layer? l = this; l is not null; l = l.Parent)
+                if (!l.Visible) return false;
+            return true;
+        }
+    }
+
+    /// <summary>Nesting depth: 0 at the top level.</summary>
+    public int Depth
+    {
+        get
+        {
+            int d = 0;
+            for (var p = Parent; p is not null; p = p.Parent) d++;
+            return d;
+        }
+    }
+
+    /// <summary>True when <paramref name="group"/> is this layer's parent, grandparent, ….</summary>
+    public bool IsInside(GroupLayer group)
+    {
+        for (var p = Parent; p is not null; p = p.Parent)
+            if (ReferenceEquals(p, group)) return true;
+        return false;
+    }
+
     public LayerProperties Properties => new(Name, Visible, Opacity, BlendMode, AlphaLock, ClipToBelow);
+
+    /// <summary>What <paramref name="p"/> becomes on this kind of layer (e.g. groups have no alpha lock).</summary>
+    public virtual LayerProperties Sanitize(LayerProperties p) =>
+        p with { Opacity = Math.Clamp(p.Opacity, 0f, 1f) };
 
     internal void Apply(LayerProperties p)
     {
+        p = Sanitize(p);
         Name = p.Name;
         Visible = p.Visible;
-        Opacity = Math.Clamp(p.Opacity, 0f, 1f);
+        Opacity = p.Opacity;
         BlendMode = p.BlendMode;
         AlphaLock = p.AlphaLock;
         ClipToBelow = p.ClipToBelow;
@@ -50,4 +88,44 @@ public sealed class RasterLayer : Layer
     internal RasterLayer(LayerId id, string name) : base(id, name) { }
 
     public Track<RasterCel> Track { get; } = new();
+
+    /// <summary>Pass-through is for groups; a raster layer gets Normal instead.</summary>
+    public override LayerProperties Sanitize(LayerProperties p) => base.Sanitize(p) with
+    {
+        BlendMode = p.BlendMode == BlendMode.PassThrough ? BlendMode.Normal : p.BlendMode,
+    };
+}
+
+/// <summary>
+/// A folder of layers (bottom first). With <see cref="BlendMode.PassThrough"/> (the default) its members blend
+/// straight into what is below the group and the group's opacity fades that result; any other blend mode
+/// <i>isolates</i> the group: its members are composited on their own, then blended as one layer. Clipping
+/// inside a group only looks for a base among the group's own members.
+/// </summary>
+public sealed class GroupLayer : Layer
+{
+    internal GroupLayer(LayerId id, string name) : base(id, name) => BlendMode = BlendMode.PassThrough;
+
+    internal readonly List<Layer> ChildList = new();
+
+    /// <summary>Members, bottom first.</summary>
+    public IReadOnlyList<Layer> Children => ChildList;
+
+    public bool IsPassThrough => BlendMode == BlendMode.PassThrough;
+
+    /// <summary>Every layer inside, at any depth, in stack order (bottom first; a group after its members).</summary>
+    public IEnumerable<Layer> Descendants
+    {
+        get
+        {
+            foreach (var child in ChildList)
+            {
+                if (child is GroupLayer g)
+                    foreach (var d in g.Descendants) yield return d;
+                yield return child;
+            }
+        }
+    }
+
+    public override LayerProperties Sanitize(LayerProperties p) => base.Sanitize(p) with { AlphaLock = false };
 }

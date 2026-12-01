@@ -77,7 +77,7 @@ public class MergeDownTests
     public static TheoryData<BlendMode, float, bool> ModesOpacitiesClip()
     {
         var data = new TheoryData<BlendMode, float, bool>();
-        foreach (var mode in Enum.GetValues<BlendMode>())
+        foreach (var mode in BlendModes.Pixel)
             foreach (var opacity in new[] { 1f, 0.6f, 0.25f, 0f })
                 foreach (var clip in new[] { false, true })
                     data.Add(mode, opacity, clip);

@@ -3,9 +3,9 @@ using Gopaint.Core.Imaging;
 namespace Gopaint.Core.Model;
 
 /// <summary>
-/// Which grid every layer shows at one frame (null = hidden or blank), so a view can tell which tiles a frame
-/// change or a key edit actually affects. A layer's pixels (blend mode, clipping of the layers above it) only
-/// reach its own tiles, so the tiles to re-composite are the union of the old and new grids' tiles of every layer
+/// Which grid every layer (at any depth) shows at one frame (null = hidden, blank or a group), so a view can tell
+/// which tiles a frame change or a key edit actually affects. A layer's pixels (blend mode, clipping of the layers
+/// above it, the groups it is in) only reach its own tiles, so the tiles to re-composite are the union of the old and new grids' tiles of every layer
 /// whose exposure changed — none at all across a hold.
 /// <para>Grids are compared by reference: pixel edits inside a grid are reported by <see cref="Document.TilesChanged"/>.</para>
 /// </summary>
@@ -22,15 +22,8 @@ public sealed class ExposureSnapshot
 
     public static ExposureSnapshot Capture(Document doc, int frame)
     {
-        var stack = FrameStack.Resolve(doc, frame);
-        var layers = new Layer[stack.Length];
-        var grids = new SparseTileGrid?[stack.Length];
-        for (int i = 0; i < stack.Length; i++)
-        {
-            layers[i] = stack[i].Layer;
-            grids[i] = stack[i].Grid;
-        }
-        return new ExposureSnapshot(layers, grids);
+        var entries = FrameStack.Flatten(FrameStack.Resolve(doc, frame)).ToArray();
+        return new ExposureSnapshot(entries.Select(e => e.Layer).ToArray(), entries.Select(e => e.Grid).ToArray());
     }
 
     /// <summary>

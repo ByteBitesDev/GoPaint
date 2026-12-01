@@ -5,8 +5,9 @@ using Gopaint.Core.Model;
 namespace Gopaint.App.Timeline;
 
 /// <summary>
-/// The layer × frame grid, drawn in one <see cref="_Draw"/> (no node per cell). Rows are layers, top layer first
-/// like the layer panel; columns are frames, numbered from 1 for the user. A cell shows a key with a drawing
+/// The layer × frame grid, drawn in one <see cref="_Draw"/> (no node per cell). Rows are the layer panel's rows
+/// (<see cref="AppState.LayerRows"/>: top layer first, group members indented under their group, folded groups'
+/// members left out; clicking a group's arrow folds it); columns are frames, numbered from 1 for the user. A cell shows a key with a drawing
 /// (solid block), its hold (bar), a blank key (×) or nothing. Click or drag in the ruler or a row to scrub; clicking
 /// a row also selects its layer. Scrolling is owned by <see cref="TimelinePanel"/> through <see cref="ScrollX"/> /
 /// <see cref="ScrollY"/>.
@@ -36,6 +37,8 @@ public partial class TimelineGrid : Control
     private static readonly Color PlayheadColumn = new(0.95f, 0.35f, 0.3f, 0.16f);
     private static readonly Color Text = new(0.85f, 0.85f, 0.88f);
     private static readonly Color DimText = new(0.55f, 0.55f, 0.6f);
+    private static readonly Color GroupRowCells = new(1f, 1f, 1f, 0.03f);
+    private const float Indent = 12f;
 
     private AppState _app = null!;
     private float _scrollX, _scrollY;
@@ -55,7 +58,7 @@ public partial class TimelineGrid : Control
             var doc = _app?.Document;
             if (doc is null) return Vector2.Zero;
             int frames = Math.Max(doc.FrameCount, LastKeyFrame(doc) + 1) + TrailingFrames;
-            return new Vector2(frames * CellWidth, doc.Layers.Count * RowHeight);
+            return new Vector2(frames * CellWidth, _app.LayerRows().Count * RowHeight);
         }
     }
 
@@ -73,7 +76,7 @@ public partial class TimelineGrid : Control
     private static int LastKeyFrame(Document doc)
     {
         int last = 0;
-        foreach (var l in doc.Layers)
+        foreach (var l in doc.AllLayers)
             if (l is RasterLayer r && r.Track.LastKeyFrame is { } f) last = Math.Max(last, f);
         return last;
     }
@@ -91,15 +94,17 @@ public partial class TimelineGrid : Control
         int firstFrame = Math.Max(0, (int)(_scrollX / CellWidth));
         int lastFrame = firstFrame + (int)(ViewSize.X / CellWidth) + 1;
         float X(int frame) => NameWidth + frame * CellWidth - _scrollX;
-        int rows = doc.Layers.Count;
+        var layerRows = _app.LayerRows();
+        int rows = layerRows.Count;
 
         // Rows (top layer first).
         for (int row = 0; row < rows; row++)
         {
             float y = RulerHeight + row * RowHeight - _scrollY;
             if (y + RowHeight < RulerHeight || y > Size.Y) continue;
-            var layer = doc.Layers[rows - 1 - row];
+            var layer = layerRows[row];
             bool active = ReferenceEquals(layer, _app.ActiveLayer);
+            if (layer is GroupLayer) DrawRect(new Rect2(NameWidth, y, Size.X - NameWidth, RowHeight), GroupRowCells);
             if (active) DrawRect(new Rect2(NameWidth, y, Size.X - NameWidth, RowHeight), ActiveRowCells);
             if (layer is RasterLayer raster) DrawTrack(raster, doc, y, firstFrame, lastFrame, active, X);
             DrawLine(new Vector2(NameWidth, y + RowHeight - 0.5f), new Vector2(Size.X, y + RowHeight - 0.5f), GridLine);
@@ -135,10 +140,22 @@ public partial class TimelineGrid : Control
         {
             float y = RulerHeight + row * RowHeight - _scrollY;
             if (y + RowHeight < RulerHeight || y > Size.Y) continue;
-            var layer = doc.Layers[rows - 1 - row];
+            var layer = layerRows[row];
             if (ReferenceEquals(layer, _app.ActiveLayer)) DrawRect(new Rect2(0, y, NameWidth, RowHeight), ActiveRow);
-            DrawString(font, new Vector2(8, y + RowHeight - 7), layer.Name, HorizontalAlignment.Left, NameWidth - 12,
-                fontSize + 1, layer.Visible ? Text : DimText);
+            float x = 8 + layer.Depth * Indent;
+            var color = layer.IsVisibleInTree ? Text : DimText;
+            if (layer is GroupLayer group)
+            {
+                // Fold arrow: ▸ folded, ▾ open.
+                var c = new Vector2(x + 4, y + RowHeight / 2);
+                var arrow = _app.IsCollapsed(group)
+                    ? new[] { c + new Vector2(-3, -5), c + new Vector2(4, 0), c + new Vector2(-3, 5) }
+                    : new[] { c + new Vector2(-5, -3), c + new Vector2(5, -3), c + new Vector2(0, 4) };
+                DrawColoredPolygon(arrow, color);
+                x += Indent;
+            }
+            DrawString(font, new Vector2(x, y + RowHeight - 7), layer.Name, HorizontalAlignment.Left, Math.Max(1, NameWidth - x - 4),
+                fontSize + 1, color);
         }
         DrawRect(new Rect2(0, 0, NameWidth, RulerHeight), RulerColor); // keep the ruler corner clean when rows scroll
         DrawString(font, new Vector2(8, RulerHeight - 6), $"{doc.Fps} fps", HorizontalAlignment.Left, NameWidth - 12, fontSize, DimText);
@@ -204,8 +221,18 @@ public partial class TimelineGrid : Control
         if (selectLayer && pos.Y >= RulerHeight)
         {
             int row = (int)((pos.Y - RulerHeight + _scrollY) / RowHeight);
-            int index = doc.Layers.Count - 1 - row;
-            if (row >= 0 && index >= 0 && doc.Layers[index] is RasterLayer layer) _app.SetActiveLayer(layer);
+            var layerRows = _app.LayerRows();
+            if (row >= 0 && row < layerRows.Count)
+            {
+                var layer = layerRows[row];
+                float arrowX = 8 + layer.Depth * Indent;
+                if (layer is GroupLayer group && pos.X >= arrowX - 4 && pos.X < arrowX + Indent)
+                {
+                    _app.SetCollapsed(group, !_app.IsCollapsed(group)); // the fold arrow only folds
+                    return;
+                }
+                _app.SetActiveLayer(layer);
+            }
         }
         if (pos.X < NameWidth && selectLayer) return; // pressing on a name only selects the layer
         int frame = (int)Math.Floor((Math.Max(pos.X, NameWidth) - NameWidth + _scrollX) / CellWidth);

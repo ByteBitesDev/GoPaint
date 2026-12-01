@@ -113,7 +113,7 @@ public class GopaintFileTests(ITestOutputHelper output)
     [Fact]
     public void AllBlendModes_RoundTrip()
     {
-        foreach (var mode in Enum.GetValues<BlendMode>())
+        foreach (var mode in BlendModes.Pixel)
         {
             var doc = new DocumentBuilder(64, 64).AddRasterLayer("A").Build();
             new CommandHistory().Execute(new SetLayerPropertiesCommand(doc, doc.Layers[0], doc.Layers[0].Properties with { BlendMode = mode, Opacity = 0.37f }));
@@ -121,6 +121,55 @@ public class GopaintFileTests(ITestOutputHelper output)
             Assert.Equal(mode, p.BlendMode);
             Assert.Equal(0.37f, p.Opacity);
         }
+    }
+
+    [Fact]
+    public void Groups_RoundTrip_NestedWithSettings()
+    {
+        var doc = new DocumentBuilder(W, H, frameCount: 3)
+            .AddRasterLayer("Paper", 1f, Fill((_, _) => Rgba.Pack(250, 248, 240, 255)))
+            .BeginGroup("Character", BlendMode.PassThrough, 0.8f)
+            .AddRasterLayer("Colour", 1f, Fill((x, y) => (x / 40 + y / 30) % 3 == 0 ? Rgba.Pack(30, 120, 250, 200) : 0))
+            .BeginGroup("Lines", BlendMode.Multiply, 0.6f)
+            .AddRasterLayer("Ink", 1f, Fill((x, y) => (x + y) % 50 < 6 ? Rgba.Pack(20, 20, 20, 255) : 0))
+            .EndGroup()
+            .BeginGroup("Empty").EndGroup()
+            .EndGroup()
+            .AddRasterLayer("Shade", 0.5f, Fill((x, _) => x > W / 2 ? Rgba.Pack(0, 0, 80, 255) : 0))
+            .Build();
+        doc.AllLayers.Single(l => l.Name == "Shade").ClipToBelow = true; // clipped to the Character group
+        doc.AllLayers.Single(l => l.Name == "Empty").Visible = false;
+
+        var loaded = RoundTrip(doc);
+        string Describe(Document d) => string.Join(" | ", d.AllLayers.Select(l =>
+            $"{l.Id.Value}:{l.Name}@{l.Depth}:{l.GetType().Name}:{l.Properties}:{l.Parent?.Name}"));
+        Assert.Equal(Describe(doc), Describe(loaded));
+        for (int f = 0; f < doc.FrameCount; f++) Assert.Equal(Composite(doc, f), Composite(loaded, f));
+        // Ids keep counting after the highest one in the file.
+        Assert.True(loaded.NextLayerIdValue > doc.AllLayers.Max(l => l.Id.Value));
+    }
+
+    [Fact]
+    public void UnknownLayerKind_IsRefusedWithItsName()
+    {
+        var doc = new DocumentBuilder(W, H).AddRasterLayer("A").Build();
+        using var ms = new MemoryStream();
+        GopaintFile.Save(ms, DocumentSnapshot.Capture(doc));
+        var bytes = ms.ToArray();
+        using var edited = new MemoryStream();
+        edited.Write(bytes);
+        using (var zip = new ZipArchive(edited, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var entry = zip.GetEntry("manifest.json")!;
+            string json;
+            using (var r = new StreamReader(entry.Open())) json = r.ReadToEnd();
+            entry.Delete();
+            using var w = new StreamWriter(zip.CreateEntry("manifest.json").Open());
+            w.Write(json.Replace("\"kind\":\"raster\"", "\"kind\":\"vector\""));
+        }
+        edited.Position = 0;
+        var ex = Assert.Throws<GopaintFormatException>(() => GopaintFile.Load(edited));
+        Assert.Contains("vector", ex.Message);
     }
 
     [Fact]

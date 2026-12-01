@@ -27,7 +27,10 @@ public partial class AppState : Node
 
     public Document? Document { get; private set; }
     public CommandHistory History { get; private set; } = new();
-    public RasterLayer? ActiveLayer { get; private set; }
+    /// <summary>The layer the panel's cursor is on; may be a group, which tools don't paint on.</summary>
+    public Layer? ActiveLayer { get; private set; }
+    /// <summary>The active layer when it is a raster layer — what brush, fill and timeline edits work on.</summary>
+    public RasterLayer? ActiveRaster => ActiveLayer as RasterLayer;
     public int CurrentFrame { get; private set; }
     public ToolKind Tool { get; private set; } = ToolKind.Brush;
     public BrushSettings Brush { get; private set; } = new();
@@ -89,10 +92,10 @@ public partial class AppState : Node
         History = new CommandHistory();
         History.Changed += OnHistoryChanged;
         CurrentFrame = 0;
-        ActiveLayer = null;
-        for (int i = document.Layers.Count - 1; i >= 0 && ActiveLayer is null; i--)
-            ActiveLayer = document.Layers[i] as RasterLayer;
-        _activeIndex = ActiveLayer is null ? -1 : document.IndexOf(ActiveLayer);
+        var all = document.AllLayers.ToList();
+        ActiveLayer = all.LastOrDefault(l => l is RasterLayer) ?? all.LastOrDefault();
+        _activeStackIndex = ActiveLayer is null ? -1 : document.StackIndexOf(ActiveLayer);
+        _collapsed.Clear();
         _selection.Clear();
         if (ActiveLayer is not null) _selection.Add(ActiveLayer);
         DocumentChanged?.Invoke();
@@ -137,7 +140,7 @@ public partial class AppState : Node
     /// </summary>
     public bool FillAt(int x, int y)
     {
-        if (IsStroking || Document is not { } doc || ActiveLayer is not { Visible: true } layer || !doc.Bounds.Contains(x, y))
+        if (IsStroking || Document is not { } doc || ActiveRaster is not { IsVisibleInTree: true } layer || !doc.Bounds.Contains(x, y))
             return false;
         StopPlayback();
         bool created = false;
@@ -217,7 +220,7 @@ public partial class AppState : Node
     /// <summary>Jumps to the active layer's previous (-1) or next (+1) key.</summary>
     public void StepKey(int direction)
     {
-        if (ActiveLayer is not { } layer) return;
+        if (ActiveRaster is not { } layer) return;
         StopPlayback();
         var target = direction < 0 ? layer.Track.PreviousKeyFrame(CurrentFrame) : layer.Track.NextKeyFrame(CurrentFrame);
         if (target is { } f) SetCurrentFrame(f);
@@ -287,7 +290,7 @@ public partial class AppState : Node
 
     private void EditTrack(Func<Document, RasterLayer, TrackEditCommand?> build)
     {
-        if (IsStroking || Document is not { } doc || ActiveLayer is not { } layer) return;
+        if (IsStroking || Document is not { } doc || ActiveRaster is not { } layer) return;
         StopPlayback();
         if (build(doc, layer) is not { } command) return;
         Execute(command);
@@ -308,35 +311,74 @@ public partial class AppState : Node
 
     // ---------------------------------------------------------------- layers
 
-    private int _activeIndex = -1; // where the active layer was, to pick a neighbour if it disappears
+    private int _activeStackIndex = -1; // where the active layer was (Document.AllLayers), to pick a neighbour if it disappears
 
     private readonly List<Layer> _selection = new();
+    private readonly HashSet<LayerId> _collapsed = new();
 
-    /// <summary>Selected layers, bottom first; always contains <see cref="ActiveLayer"/> (the one tools paint on).</summary>
+    /// <summary>
+    /// Selected layers in stack order (bottom first, a group after its members); always contains
+    /// <see cref="ActiveLayer"/>. May hold a group and layers inside it.
+    /// </summary>
     public IReadOnlyList<Layer> SelectedLayers => _selection;
 
-    /// <summary>Makes <paramref name="layer"/> active and the only selected layer.</summary>
-    public void SetActiveLayer(RasterLayer layer)
+    /// <summary>Folded in the layer panel and timeline (view state: not saved, not undoable).</summary>
+    public bool IsCollapsed(GroupLayer group) => _collapsed.Contains(group.Id);
+
+    public void SetCollapsed(GroupLayer group, bool collapsed)
     {
-        if (IsStroking || Document is null || Document.IndexOf(layer) < 0) return;
+        if (collapsed ? _collapsed.Add(group.Id) : _collapsed.Remove(group.Id)) StateChanged?.Invoke();
+    }
+
+    /// <summary>Unfolds every group <paramref name="layer"/> is in, so its row shows.</summary>
+    private void Reveal(Layer layer)
+    {
+        for (var p = layer.Parent; p is not null; p = p.Parent) _collapsed.Remove(p.Id);
+    }
+
+    /// <summary>The rows the layer panel and timeline show, top first: members of folded groups left out.</summary>
+    public List<Layer> LayerRows()
+    {
+        var rows = new List<Layer>();
+        void Add(IReadOnlyList<Layer> list)
+        {
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                rows.Add(list[i]);
+                if (list[i] is GroupLayer g && !IsCollapsed(g)) Add(g.Children);
+            }
+        }
+        if (Document is { } doc) Add(doc.Layers);
+        return rows;
+    }
+
+    /// <summary>Makes <paramref name="layer"/> active and the only selected layer.</summary>
+    public void SetActiveLayer(Layer layer)
+    {
+        if (IsStroking || Document is null || !Document.Contains(layer)) return;
         if (ReferenceEquals(layer, ActiveLayer) && _selection.Count == 1) return;
         SetSelection(new[] { layer }, layer);
     }
 
     /// <summary>Multi-selection from the layer panel; <paramref name="active"/> is always included.</summary>
-    public void SetSelection(IEnumerable<Layer> layers, RasterLayer active)
+    public void SetSelection(IEnumerable<Layer> layers, Layer active)
     {
-        if (IsStroking || Document is not { } doc || doc.IndexOf(active) < 0) return;
-        var list = layers.Where(l => doc.IndexOf(l) >= 0).Append(active).Distinct().OrderBy(doc.IndexOf).ToList();
+        if (IsStroking || Document is not { } doc || !doc.Contains(active)) return;
+        var list = InStackOrder(doc, layers.Where(doc.Contains).Append(active));
         if (ReferenceEquals(active, ActiveLayer) && list.SequenceEqual(_selection)) return;
         _selection.Clear();
         _selection.AddRange(list);
         ActiveLayer = active;
-        _activeIndex = doc.IndexOf(active);
+        _activeStackIndex = doc.StackIndexOf(active);
+        Reveal(active);
         StateChanged?.Invoke();
     }
 
-    private List<RasterLayer> SelectedRaster => _selection.OfType<RasterLayer>().ToList();
+    private static List<Layer> InStackOrder(Document doc, IEnumerable<Layer> layers)
+    {
+        var set = layers.ToHashSet();
+        return doc.AllLayers.Where(set.Contains).ToList();
+    }
 
     /// <summary>Executes an already-applied multi-layer edit (see <see cref="MultiLayerEdits"/>), if any.</summary>
     private bool ExecuteMacro(Gopaint.Core.History.MacroCommand? macro)
@@ -346,31 +388,73 @@ public partial class AppState : Node
         return true;
     }
 
-    /// <summary>Selects the layer <paramref name="delta"/> positions up (+) or down (-) the stack.</summary>
+    /// <summary>Selects the row <paramref name="delta"/> rows up (+) or down (-) in the layer panel.</summary>
     public void SelectLayerRelative(int delta)
     {
         if (Document is null || ActiveLayer is null) return;
-        int i = Document.IndexOf(ActiveLayer) + delta;
-        if (i >= 0 && i < Document.Layers.Count && Document.Layers[i] is RasterLayer l) SetActiveLayer(l);
+        var rows = LayerRows();
+        int i = rows.IndexOf(ActiveLayer) - delta; // rows are top first
+        if (i >= 0 && i < rows.Count) SetActiveLayer(rows[i]);
     }
 
-    /// <summary>New empty layer directly above the active one; it becomes active.</summary>
+    /// <summary>
+    /// Where a new layer goes: directly above the active layer in its group — or, when the active layer is a group,
+    /// on top inside it (Photoshop).
+    /// </summary>
+    private (GroupLayer? Parent, int Index) InsertionPoint(Document doc) => ActiveLayer switch
+    {
+        GroupLayer g => (g, g.Children.Count),
+        { } l => (l.Parent, doc.IndexOf(l) + 1),
+        null => (null, doc.Layers.Count),
+    };
+
+    /// <summary>New empty layer directly above the active one (inside it if it is a group); it becomes active.</summary>
     public void AddLayer()
     {
         if (IsStroking || Document is not { } doc) return;
-        int index = ActiveLayer is null ? doc.Layers.Count : doc.IndexOf(ActiveLayer) + 1;
-        var command = AddLayerCommand.NewRaster(doc, index, NextLayerName(doc));
+        var (parent, index) = InsertionPoint(doc);
+        var command = AddLayerCommand.NewRaster(doc, parent, index, NextName(doc, "Layer"));
         Execute(command);
-        SetActiveLayer((RasterLayer)command.Layer);
+        SetActiveLayer(command.Layer);
     }
 
-    /// <summary>Duplicates every selected layer; the copies become the selection (the active layer's copy active).</summary>
+    /// <summary>New empty group where <see cref="AddLayer"/> would put a layer; it becomes active.</summary>
+    public void AddGroup()
+    {
+        if (IsStroking || Document is not { } doc) return;
+        var (parent, index) = InsertionPoint(doc);
+        var command = AddLayerCommand.NewGroup(doc, parent, index, NextName(doc, "Group"));
+        Execute(command);
+        SetActiveLayer(command.Layer);
+    }
+
+    /// <summary>Puts the selected layers into a new group in place of the topmost of them; the group becomes active.</summary>
+    public void GroupSelected()
+    {
+        if (IsStroking || Document is not { } doc || _selection.Count == 0) return;
+        if (ExecuteMacro(MultiLayerEdits.Group(doc, _selection.ToList(), NextName(doc, "Group"), out var group)))
+            SetActiveLayer(group!);
+    }
+
+    public bool CanUngroup => ActiveLayer is GroupLayer;
+
+    /// <summary>Moves the active group's members out into its place and removes it; the members become the selection.</summary>
+    public void UngroupActive()
+    {
+        if (IsStroking || Document is not { } doc || ActiveLayer is not GroupLayer group) return;
+        var members = group.Children.ToList();
+        if (!ExecuteMacro(MultiLayerEdits.Ungroup(doc, group))) return;
+        if (members.Count > 0) SetSelection(members, members[^1]);
+    }
+
+    /// <summary>Duplicates every selected layer (a group with everything in it); the copies become the selection.</summary>
     public void DuplicateSelected()
     {
         if (IsStroking || Document is not { } doc || ActiveLayer is not { } active) return;
-        var sources = SelectedRaster;
+        var sources = MultiLayerEdits.Outermost(doc, _selection);
         if (!ExecuteMacro(MultiLayerEdits.Duplicate(doc, sources, out var copies))) return;
-        SetSelection(copies, copies[Math.Max(0, sources.IndexOf(active))]);
+        int i = sources.IndexOf(active);
+        SetSelection(copies, copies[i >= 0 ? i : copies.Count - 1]);
     }
 
     /// <summary>Deletes the selected layers unless that would delete every layer.</summary>
@@ -380,7 +464,8 @@ public partial class AppState : Node
         ExecuteMacro(MultiLayerEdits.Delete(doc, _selection.ToList()));
     }
 
-    public bool CanDeleteSelected => Document is { } doc && _selection.Count > 0 && _selection.Count < doc.Layers.Count;
+    public bool CanDeleteSelected =>
+        Document is { } doc && _selection.Count > 0 && !doc.Layers.All(MultiLayerEdits.Outermost(doc, _selection).Contains);
 
     /// <summary>Shows the selected layers if any is hidden, otherwise hides them all.</summary>
     public void ToggleSelectedVisible()
@@ -395,10 +480,10 @@ public partial class AppState : Node
     {
         if (IsStroking || Document is not { } doc) return;
         StopPlayback();
-        int index = ActiveLayer is null ? doc.Layers.Count : doc.IndexOf(ActiveLayer) + 1;
-        var command = AddLayerCommand.FromImage(doc, index, name, straightPixels, width, height, CurrentFrame);
+        var (parent, index) = InsertionPoint(doc);
+        var command = AddLayerCommand.FromImage(doc, parent, index, name, straightPixels, width, height, CurrentFrame);
         Execute(command);
-        SetActiveLayer((RasterLayer)command.Layer);
+        SetActiveLayer(command.Layer);
     }
 
     /// <summary>Changes several layers' settings as one undo step.</summary>
@@ -408,14 +493,27 @@ public partial class AppState : Node
         ExecuteMacro(MultiLayerEdits.SetProperties(doc, layers, change, name));
     }
 
-    /// <summary>Moves the selected layers as a block directly above / below <paramref name="anchor"/>.</summary>
+    /// <summary>Moves the selected layers as a block directly above / below <paramref name="anchor"/>, in its group.</summary>
     public void MoveSelectedNextTo(Layer anchor, bool above)
     {
         if (IsStroking || Document is not { } doc || _selection.Contains(anchor)) return;
         ExecuteMacro(MultiLayerEdits.MoveBlock(doc, _selection.ToList(), anchor, above));
     }
 
-    public bool CanMergeSelected => _selection.Count >= 2 && _selection.All(l => l is RasterLayer);
+    /// <summary>Moves the selected layers as a block onto the top of <paramref name="group"/>'s members.</summary>
+    public void MoveSelectedInto(GroupLayer group)
+    {
+        if (IsStroking || Document is not { } doc) return;
+        _collapsed.Remove(group.Id);
+        if (!ExecuteMacro(MultiLayerEdits.MoveBlockTo(doc, _selection.ToList(), group, group.Children.Count))) StateChanged?.Invoke();
+    }
+
+    /// <summary>True when <paramref name="layer"/> is selected or inside a selected group (it moves with a drag).</summary>
+    public bool MovesWithSelection(Layer layer) =>
+        _selection.Contains(layer) || _selection.Any(s => s is GroupLayer g && layer.IsInside(g));
+
+    public bool CanMergeSelected =>
+        _selection.Count >= 2 && _selection.All(l => l is RasterLayer) && _selection.All(l => ReferenceEquals(l.Parent, _selection[0].Parent));
 
     /// <summary>Why the last <see cref="MergeSelected"/> was refused (None when it merged).</summary>
     public MergeDownBlocker LastMergeBlocker { get; private set; }
@@ -424,28 +522,25 @@ public partial class AppState : Node
     public void MergeSelected()
     {
         if (IsStroking || Document is not { } doc || !CanMergeSelected) return;
-        var target = (RasterLayer)_selection[0];
-        bool merged = ExecuteMacro(MultiLayerEdits.Merge(doc, SelectedRaster, out var blocker));
+        var layers = _selection.OfType<RasterLayer>().ToList();
+        var target = layers[0];
+        bool merged = ExecuteMacro(MultiLayerEdits.Merge(doc, layers, out var blocker));
         LastMergeBlocker = blocker;
         if (merged) SetActiveLayer(target);
         else StateChanged?.Invoke();
     }
 
+    /// <summary>
+    /// Moves the active layer one place up (+1) or down (-1) in its group; past the top or bottom of the group it
+    /// steps out of it, landing just above / below the group.
+    /// </summary>
     public void MoveActiveLayer(int delta)
     {
-        if (IsStroking || Document is not { } doc || ActiveLayer is null) return;
-        int to = doc.IndexOf(ActiveLayer) + delta;
-        if (to < 0 || to >= doc.Layers.Count) return;
-        Execute(new MoveLayerCommand(doc, ActiveLayer, to));
-    }
-
-    /// <summary>Moves <paramref name="layer"/> to stack position <paramref name="toIndex"/> (0 = bottom); no-op if it is already there.</summary>
-    public void MoveLayer(Layer layer, int toIndex)
-    {
-        if (IsStroking || Document is not { } doc) return;
-        int from = doc.IndexOf(layer);
-        if (from < 0 || toIndex < 0 || toIndex >= doc.Layers.Count || toIndex == from) return;
-        Execute(new MoveLayerCommand(doc, layer, toIndex));
+        if (IsStroking || Document is not { } doc || ActiveLayer is not { } layer) return;
+        int to = doc.IndexOf(layer) + delta;
+        if (to >= 0 && to < doc.SiblingsOf(layer).Count) Execute(new MoveLayerCommand(doc, layer, to));
+        else if (layer.Parent is { } group && MoveLayerCommand.ToSlot(doc, layer, group.Parent, doc.IndexOf(group) + (delta > 0 ? 1 : 0)) is { } move)
+            Execute(move);
     }
 
     /// <summary>
@@ -462,7 +557,7 @@ public partial class AppState : Node
     public void MergeDown()
     {
         if (!CanMergeDown) return;
-        var command = new MergeDownCommand(Document!, ActiveLayer!);
+        var command = new MergeDownCommand(Document!, (RasterLayer)ActiveLayer!);
         Execute(command);
         SetActiveLayer(command.Lower);
     }
@@ -474,7 +569,7 @@ public partial class AppState : Node
     public void SetLayerProperties(Layer layer, Func<LayerProperties, LayerProperties> change, bool mergeWithPrevious = false)
     {
         if (IsStroking || Document is not { } doc) return;
-        var after = change(layer.Properties);
+        var after = layer.Sanitize(change(layer.Properties));
         if (after == layer.Properties) return;
         Execute(new SetLayerPropertiesCommand(doc, layer, after), mergeWithPrevious);
     }
@@ -486,7 +581,7 @@ public partial class AppState : Node
 
     public void ToggleActiveAlphaLock()
     {
-        if (ActiveLayer is { } l) SetLayerProperties(l, p => p with { AlphaLock = !p.AlphaLock });
+        if (ActiveLayer is RasterLayer l) SetLayerProperties(l, p => p with { AlphaLock = !p.AlphaLock });
     }
 
     public void SetActiveBlendMode(BlendMode mode)
@@ -497,32 +592,33 @@ public partial class AppState : Node
     private void OnLayersChanged(LayersChangedEventArgs e)
     {
         if (Document is not { } doc) return;
-        // Undo/redo can remove the active layer; fall back to whatever now sits where it was.
-        _selection.RemoveAll(l => doc.IndexOf(l) < 0);
-        if (ActiveLayer is null || doc.IndexOf(ActiveLayer) < 0)
+        // Undo/redo can remove the active layer; fall back to whatever now sits where it was (a raster layer if any).
+        _selection.RemoveAll(l => !doc.Contains(l));
+        if (ActiveLayer is null || !doc.Contains(ActiveLayer))
         {
+            var all = doc.AllLayers.ToList();
             ActiveLayer = null;
-            if (doc.Layers.Count > 0)
+            if (all.Count > 0)
             {
-                int i = Math.Clamp(_activeIndex, 0, doc.Layers.Count - 1);
-                for (int k = i; k >= 0 && ActiveLayer is null; k--) ActiveLayer = doc.Layers[k] as RasterLayer;
-                for (int k = i + 1; k < doc.Layers.Count && ActiveLayer is null; k++) ActiveLayer = doc.Layers[k] as RasterLayer;
+                int i = Math.Clamp(_activeStackIndex, 0, all.Count - 1);
+                for (int k = i; k >= 0 && ActiveLayer is null; k--) ActiveLayer = all[k] as RasterLayer;
+                for (int k = i + 1; k < all.Count && ActiveLayer is null; k++) ActiveLayer = all[k] as RasterLayer;
+                ActiveLayer ??= all[i];
             }
         }
-        _activeIndex = ActiveLayer is null ? -1 : doc.IndexOf(ActiveLayer);
-        if (ActiveLayer is not null && !_selection.Contains(ActiveLayer)) _selection.Add(ActiveLayer);
-        _selection.Sort((a, b) => doc.IndexOf(a).CompareTo(doc.IndexOf(b)));
+        _activeStackIndex = ActiveLayer is null ? -1 : doc.StackIndexOf(ActiveLayer);
+        var sorted = InStackOrder(doc, ActiveLayer is null ? _selection : _selection.Append(ActiveLayer));
+        _selection.Clear();
+        _selection.AddRange(sorted);
         StateChanged?.Invoke();
     }
 
-    private static string NextLayerName(Document doc)
+    /// <summary>"Layer 4", "Group 2": the first number not used by a layer name yet.</summary>
+    private static string NextName(Document doc, string prefix)
     {
-        for (int n = doc.Layers.Count + 1; ; n++)
-        {
-            string name = $"Layer {n}";
-            bool taken = false;
-            foreach (var l in doc.Layers) taken |= l.Name == name;
-            if (!taken) return name;
-        }
+        var names = doc.AllLayers.Select(l => l.Name).ToHashSet();
+        int n = doc.AllLayers.Count(l => prefix == "Group" ? l is GroupLayer : l is RasterLayer) + 1;
+        while (names.Contains($"{prefix} {n}")) n++;
+        return $"{prefix} {n}";
     }
 }

@@ -117,6 +117,9 @@ public partial class Main : Control
         Add(Shortcuts.LayerNew, "New layer", "Layer", a.AddLayer, group: "make");
         Add(Shortcuts.LayerDuplicate, "Duplicate layers", "Layer", a.DuplicateSelected, group: "make");
         Add(Shortcuts.LayerDelete, "Delete layers", "Layer", a.DeleteSelected, () => Doc() && a.CanDeleteSelected, group: "make");
+        Add(Shortcuts.LayerNewGroup, "New group", "Layer", a.AddGroup, group: "group");
+        Add(Shortcuts.LayerGroup, "Group layers", "Layer", a.GroupSelected, () => Doc() && a.SelectedLayers.Count > 0, group: "group");
+        Add(Shortcuts.LayerUngroup, "Ungroup", "Layer", a.UngroupActive, () => Doc() && a.CanUngroup, group: "group");
         Add(Shortcuts.LayerMergeDown, "Merge down", "Layer", a.MergeDown, () => a.CanMergeDown, group: "merge");
         Add(Shortcuts.LayerMergeSelected, "Merge selected layers", "Layer", a.MergeSelected, () => Doc() && a.CanMergeSelected, group: "merge");
         Add(Shortcuts.LayerToggleVisible, "Show / hide layers", "Layer", a.ToggleSelectedVisible, group: "props");
@@ -189,6 +192,7 @@ public partial class Main : Control
         if (Array.IndexOf(args, "--demo-drag") >= 0) await DemoDragRow();
         if (Array.IndexOf(args, "--demo-dock") >= 0) await DemoDock();
         if (Array.IndexOf(args, "--demo-multi") >= 0) await DemoMulti();
+        if (Array.IndexOf(args, "--demo-groups") >= 0) await DemoGroups();
         if (Array.IndexOf(args, "--demo-shortcuts") >= 0) await DemoShortcuts();
         if (demoStrokes) await DrawDemoStrokes();
         if (Array.IndexOf(args, "--demo-timeline") >= 0) await DrawDemoTimeline();
@@ -403,6 +407,60 @@ public partial class Main : Control
                  $"layers match {after == names} ({after}) · unsaved {_app.History.IsDirty}");
     }
 
+    /// <summary>
+    /// Groups through the real paths: Shapes + Ink grouped with Ctrl+G; a stroke on Ink inside the group; the group
+    /// faded to 50% (pass-through); a new layer stepped out above the group (Ctrl+]), clipped to it and painted with a
+    /// wide yellow band, which must show only where the group has pixels; then another new layer dragged onto the
+    /// group's row (real drag-and-drop), which must land on top inside the group.
+    /// </summary>
+    private async Task DemoGroups()
+    {
+        var origin = _canvas.GetGlobalRect().Position;
+        Vector2 Screen(float docX, float docY) => origin + _canvas.ViewTransform * new Vector2(docX, docY);
+        static string Tree(System.Collections.Generic.IReadOnlyList<Gopaint.Core.Model.Layer> layers) =>
+            string.Join(",", layers.Select(l => l is Gopaint.Core.Model.GroupLayer g ? $"{g.Name}[{Tree(g.Children)}]" : l.Name));
+
+        var doc = _app.Document!;
+        var shapes = doc.Layers[1];
+        var ink = (Gopaint.Core.Model.RasterLayer)doc.Layers[2];
+        _app.SetSelection(new[] { shapes, ink }, ink);
+        ActionRegistry.Run(Shortcuts.LayerGroup);
+        var group = (Gopaint.Core.Model.GroupLayer)_app.ActiveLayer!;
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+
+        _app.SetActiveLayer(ink);
+        _app.UpdateCurrentBrush(b => b with { Diameter = 50f, Hardness = 0.8f, Color = Gopaint.Core.Imaging.Rgba.Pack(30, 30, 60, 255) });
+        await Stroke(t => Screen(250 + t * 1400, 250 + MathF.Sin(t * MathF.Tau) * 120), _ => 1f);
+
+        _app.SetLayerProperties(group, p => p with { Opacity = 0.5f });
+
+        _app.AddLayer();                 // above Ink, inside the group…
+        ActionRegistry.Run(Shortcuts.LayerMoveUp); // …Ctrl+] at the top of the group steps out above it
+        var band = _app.ActiveLayer!;
+        _app.ToggleActiveClip();         // clipped to the group: masked by its content
+        _app.UpdateCurrentBrush(b => b with { Diameter = 260f, Hardness = 0.7f, Color = Gopaint.Core.Imaging.Rgba.Pack(255, 210, 0, 255) });
+        await Stroke(t => Screen(100 + t * 1700, 820 - t * 300), _ => 1f);
+        _app.UpdateCurrentBrush(b => b with { Diameter = 40f });
+
+        // Under the band: (120, 815) is bare paper (no group pixels), (672, 719) is inside the red disc.
+        uint Sample(int x, int y) => Gopaint.Core.Model.FrameCompositor.SamplePixel(doc, 0, x, y);
+        uint outsideOn = Sample(120, 815), insideOn = Sample(672, 719);
+        _app.SetLayerProperties(band, p => p with { Visible = false });
+        bool clippedOut = Sample(120, 815) == outsideOn, yellowIn = Sample(672, 719) != insideOn;
+        _app.Undo();
+
+        _app.AddLayer();
+        var loose = _app.ActiveLayer!;
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        var panel = (LayersPanel)_shell.Panels["layers"];
+        await DragMouse(panel.RowGlobalRect(loose).GetCenter(), () => panel.RowGlobalRect(group).GetCenter());
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+
+        GD.Print($"groups: {Tree(doc.Layers)} · band parent {band.Parent?.Name ?? "top"}, clipped {band.ClipToBelow} · " +
+                 $"band outside group pixels hidden {clippedOut}, inside shown {yellowIn} · dragged layer in group {ReferenceEquals(loose.Parent, group)} · " +
+                 $"undo: {_app.History.NextUndoName}");
+    }
+
     /// <summary>Multi-select Shapes + Ink (as Ctrl+click would), hide/show them, then merge them with the menu action.</summary>
     private async Task DemoMulti()
     {
@@ -476,7 +534,7 @@ public partial class Main : Control
         // A layer with no keys: a stroke on frame 3 must create a drawing there (one undo step), frames 1–2 stay empty.
         _app.SetCurrentFrame(0);
         _app.AddLayer();
-        var marks = _app.ActiveLayer!;
+        var marks = _app.ActiveRaster!;
         _app.RemoveKey(); // its only key → the layer shows nothing anywhere
         _app.SetCurrentFrame(2);
         int undoBefore = _app.History.UndoCount;
@@ -544,7 +602,7 @@ public partial class Main : Control
         _app.SetActiveLayer((Gopaint.Core.Model.RasterLayer)doc.Layers[1]); // Shapes → new layer goes between Shapes and Ink
         _app.AddLayer();
         _app.SetLayerProperties(_app.ActiveLayer!, p => p with { Name = "Colour" });
-        var colour = _app.ActiveLayer!;
+        var colour = _app.ActiveRaster!;
         _app.SetTool(ToolKind.Fill);
         _app.UpdateFill(f => f with { Source = Gopaint.Core.Painting.FillSource.Picture, Expand = 1, CloseGaps = 0 });
 

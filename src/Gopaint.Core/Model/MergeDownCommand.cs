@@ -10,16 +10,18 @@ public enum MergeDownBlocker
     NotInDocument,
     /// <summary>Nothing below to merge into.</summary>
     BottomLayer,
-    /// <summary>The layer or the one below isn't a raster layer.</summary>
+    /// <summary>The layer or the one below isn't a raster layer (e.g. a group).</summary>
     NotRaster,
     /// <summary>The layer or the one below is hidden.</summary>
     Hidden,
     /// <summary>The layer below is clipped but this one isn't: the merged layer would stay clipped and lose pixels.</summary>
     LowerClipped,
+    /// <summary>Merging several layers: they aren't all in the same group.</summary>
+    DifferentGroups,
 }
 
 /// <summary>
-/// Merges a raster layer ("upper") into the layer directly below it ("lower"), Krita/CSP style:
+/// Merges a raster layer ("upper") into the layer directly below it in the same group ("lower"), Krita/CSP style:
 /// <list type="bullet">
 /// <item>The result keeps lower's settings (name, opacity, blend mode, clipping, alpha lock); upper is removed.
 /// Upper's opacity and blend mode are baked against lower's pixels only, with the display kernels
@@ -39,6 +41,7 @@ public enum MergeDownBlocker
 public sealed class MergeDownCommand : ICommand
 {
     private readonly Document _doc;
+    private readonly GroupLayer? _parent;
     private readonly int _upperIndex;
     private readonly KeyValuePair<int, CelId?>[] _keysBefore;
     private readonly KeyValuePair<int, CelId?>[] _keysAfter;
@@ -52,8 +55,9 @@ public sealed class MergeDownCommand : ICommand
             throw new InvalidOperationException($"Cannot merge '{upper.Name}' down: {blocker}.");
         _doc = doc;
         Upper = upper;
+        _parent = upper.Parent;
         _upperIndex = doc.IndexOf(upper);
-        Lower = (RasterLayer)doc.Layers[_upperIndex - 1];
+        Lower = (RasterLayer)doc.SiblingsOf(upper)[_upperIndex - 1];
 
         bool masked = upper.ClipToBelow && !Lower.ClipToBelow;
         uint opacity = CompositeLayer.ToOpacity255(upper.Opacity);
@@ -112,7 +116,7 @@ public sealed class MergeDownCommand : ICommand
         int index = doc.IndexOf(upper);
         if (index < 0) return MergeDownBlocker.NotInDocument;
         if (index == 0) return MergeDownBlocker.BottomLayer;
-        var lower = doc.Layers[index - 1];
+        var lower = doc.SiblingsOf(upper)[index - 1];
         if (upper is not RasterLayer || lower is not RasterLayer) return MergeDownBlocker.NotRaster;
         if (!upper.Visible || !lower.Visible) return MergeDownBlocker.Hidden;
         if (lower.ClipToBelow && !upper.ClipToBelow) return MergeDownBlocker.LowerClipped;
@@ -125,7 +129,7 @@ public sealed class MergeDownCommand : ICommand
         foreach (var cel in _newCels) track.AddCel(cel);
         SetKeys(track, _keysAfter);
         foreach (var cel in _retiredCels) track.RemoveCel(cel.Id);
-        _doc.RemoveLayerAt(_upperIndex);
+        _doc.RemoveLayer(_parent, _upperIndex);
         _doc.RaiseLayersChanged(Lower, LayerChangeKind.Structure);
     }
 
@@ -135,7 +139,7 @@ public sealed class MergeDownCommand : ICommand
         foreach (var cel in _retiredCels) track.AddCel(cel);
         SetKeys(track, _keysBefore);
         foreach (var cel in _newCels) track.RemoveCel(cel.Id);
-        _doc.InsertLayer(_upperIndex, Upper);
+        _doc.InsertLayer(_parent, _upperIndex, Upper);
         _doc.RaiseLayersChanged(Upper, LayerChangeKind.Structure);
     }
 

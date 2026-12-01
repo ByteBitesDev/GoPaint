@@ -14,8 +14,8 @@ public sealed class GopaintFormatException(string message, Exception? inner = nu
 /// Reads and writes <c>.gopaint</c> project files: a zip holding
 /// <list type="bullet">
 /// <item><c>manifest.json</c> — canvas, fps, length, id counters and the layer <b>tree</b> (bottom first): per layer
-/// its kind, settings, cels (each a list of <c>[tileX, tileY, tileRef]</c>) and exposure keys. Group layers (M6b)
-/// will add <c>children</c> without changing anything else.</item>
+/// its kind (<c>raster</c> or <c>group</c>), settings, and for raster layers cels (each a list of
+/// <c>[tileX, tileY, tileRef]</c>) and exposure keys; a group has <c>children</c> (bottom first) instead.</item>
 /// <item><c>tiles.bin</c> (stored, not zipped) — every distinct tile once: a header, an index of (offset, length)
 /// and one raw-Deflate blob of premultiplied RGBA8 pixels per tile. Tiles shared copy-on-write between cels are
 /// written once and shared again after loading. Blobs compress and decompress in parallel.</item>
@@ -160,13 +160,13 @@ public static class GopaintFile
         Blend = l.Properties.BlendMode.ToString(),
         AlphaLock = l.Properties.AlphaLock,
         Clip = l.Properties.ClipToBelow,
-        Cels = l.Cels.Select(c => new CelDto
+        Cels = l.Children is not null ? null : l.Cels.Select(c => new CelDto
         {
             Id = c.Id,
             Tiles = c.Tiles.OrderBy(t => t.Coord.Y).ThenBy(t => t.Coord.X)
                 .Select(t => new[] { t.Coord.X, t.Coord.Y, tileRef(t.Tile) }).ToList(),
         }).ToList(),
-        Keys = l.Keys.Select(k => new KeyDto { Frame = k.Key, Cel = k.Value?.Value }).ToList(),
+        Keys = l.Children is not null ? null : l.Keys.Select(k => new KeyDto { Frame = k.Key, Cel = k.Value?.Value }).ToList(),
         Children = l.Children?.Select(c => ToDto(c, tileRef)).ToList(),
     };
 
@@ -269,11 +269,7 @@ public static class GopaintFile
         int maxLayer = 0, maxCel = 0;
         var layerIds = new HashSet<int>();
         var celIds = new HashSet<int>();
-        foreach (var dto in m.Layers)
-        {
-            var layer = BuildLayer(dto, tiles, layerIds, celIds);
-            doc.InsertLayer(doc.Layers.Count, layer);
-        }
+        foreach (var dto in m.Layers) AddLayer(doc, null, dto, tiles, layerIds, celIds, depth: 0);
         if (layerIds.Count > 0) maxLayer = layerIds.Max();
         if (celIds.Count > 0) maxCel = celIds.Max();
         doc.NextLayerIdValue = Math.Max(m.NextLayerId, maxLayer + 1);
@@ -281,16 +277,36 @@ public static class GopaintFile
         return doc;
     }
 
-    private static Layer BuildLayer(LayerDto dto, Tile[] tiles, HashSet<int> layerIds, HashSet<int> celIds)
+    private const int MaxGroupDepth = 64;
+
+    private static void AddLayer(Document doc, GroupLayer? parent, LayerDto dto, Tile[] tiles, HashSet<int> layerIds, HashSet<int> celIds, int depth)
     {
         if (!layerIds.Add(dto.Id)) throw new GopaintFormatException($"Layer id {dto.Id} is used twice.");
-        if (dto.Kind != "raster")
-            throw new GopaintFormatException($"Layer '{dto.Name}' is of a kind this version can't open ('{dto.Kind}').");
-        if (!Enum.TryParse<BlendMode>(dto.Blend, ignoreCase: true, out var blend))
+        if (!Enum.TryParse<BlendMode>(dto.Blend, ignoreCase: true, out var blend) || !Enum.IsDefined(blend))
             throw new GopaintFormatException($"Layer '{dto.Name}' uses an unknown blend mode '{dto.Blend}'.");
+        var properties = new LayerProperties(dto.Name, dto.Visible, dto.Opacity, blend, dto.AlphaLock, dto.Clip);
+        switch (dto.Kind)
+        {
+            case "raster":
+                var raster = BuildRaster(dto, tiles, celIds);
+                raster.Apply(properties);
+                doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, raster);
+                break;
+            case "group":
+                if (depth >= MaxGroupDepth) throw new GopaintFormatException("Groups are nested too deeply.");
+                var group = new GroupLayer(new LayerId(dto.Id), dto.Name);
+                group.Apply(properties);
+                doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, group);
+                foreach (var child in dto.Children ?? new List<LayerDto>()) AddLayer(doc, group, child, tiles, layerIds, celIds, depth + 1);
+                break;
+            default:
+                throw new GopaintFormatException($"Layer '{dto.Name}' is of a kind this version can't open ('{dto.Kind}').");
+        }
+    }
 
+    private static RasterLayer BuildRaster(LayerDto dto, Tile[] tiles, HashSet<int> celIds)
+    {
         var layer = new RasterLayer(new LayerId(dto.Id), dto.Name);
-        layer.Apply(new LayerProperties(dto.Name, dto.Visible, dto.Opacity, blend, dto.AlphaLock, dto.Clip));
         foreach (var c in dto.Cels ?? new List<CelDto>())
         {
             if (!celIds.Add(c.Id)) throw new GopaintFormatException($"Cel id {c.Id} is used twice.");

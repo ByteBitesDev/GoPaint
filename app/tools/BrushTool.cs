@@ -33,7 +33,7 @@ public sealed class BrushTool
     /// <summary>Starts a stroke; returns false if there is nothing to paint on.</summary>
     public bool Begin(Vector2 docPos, bool penInverted)
     {
-        if (_app.Document is not { } doc || _app.ActiveLayer is not { Visible: true } layer) return false;
+        if (_app.Document is not { } doc || _app.ActiveRaster is not { IsVisibleInTree: true } layer) return false;
         _app.StopPlayback();
         CreatedDrawing = false;
         if (TrackEditCommand.DrawingForStroke(doc, layer, _app.CurrentFrame) is { } newDrawing)
