@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Godot;
 using Gopaint.App.Canvas;
 using Gopaint.App.Dev;
+using Gopaint.App.Files;
 using Gopaint.App.Layers;
 using Gopaint.App.Shell;
 using Gopaint.Core.Painting;
@@ -21,6 +22,7 @@ public partial class Main : Control
     private CanvasView _canvas = null!;
     private Label _status = null!;
     private ShortcutsDialog _shortcuts = null!;
+    private FileController _files = null!;
     private AppState _app = null!;
     private Vector2 _cursorDoc;
 
@@ -36,19 +38,40 @@ public partial class Main : Control
         _status = _shell.Status;
         _shortcuts = new ShortcutsDialog { Name = "Shortcuts" };
         AddChild(_shortcuts);
+        _files = new FileController { Name = "Files" };
+        AddChild(_files);
+        _files.Changed += UpdateStatus;
+        MainMenu.RecentFiles = _files.ExistingRecentFiles;
+        MainMenu.OpenRecent = _files.OpenRecent;
+        GetTree().AutoAcceptQuit = false; // closing the window asks about unsaved changes first
 
         _canvas.ViewChanged += UpdateStatus;
         _canvas.CursorMoved += pos => { _cursorDoc = pos; UpdateStatus(); };
         _app.StateChanged += UpdateStatus;
         _app.FrameChanged += UpdateStatus;
 
-        _app.OpenDocument(DemoDocument.Create());
+        // A normal start opens a blank document (or the file given on the command line) and offers crash recovery;
+        // dev runs keep the procedural demo document their checks are written against.
+        bool dev = Array.Exists(OS.GetCmdlineUserArgs(), a => a.StartsWith("--screenshot="));
+        _app.OpenDocument(dev ? DemoDocument.Create() : new NewDocumentSettings().Build());
+        var fileArg = OS.GetCmdlineUserArgs().Concat(OS.GetCmdlineArgs()).FirstOrDefault(a => !a.StartsWith('-')
+            && (a.EndsWith(Gopaint.Core.IO.GopaintFile.Extension, StringComparison.OrdinalIgnoreCase) || FileController.IsImage(a))
+            && System.IO.File.Exists(a));
+        // Statement lambdas: Callable.From would try to marshal a returned Task, which Variant can't hold.
+        if (fileArg is not null) Callable.From(() => { _ = _files.OpenPathAsync(fileArg); }).CallDeferred();
+        else if (!dev) Callable.From(() => { _files.OfferRecovery(); }).CallDeferred();
 
         // Dev aid for automated checks, e.g.:
         //   godot --path . -- --screenshot=<file.png> [--zoom=4] [--rot=30] [--demo-layers] [--demo-merge[=N]] [--demo-drag]
-        //     [--demo-strokes] [--demo-timeline] [--perf-play] [--demo-fill] [--demo-dock] [--demo-shortcuts] [--demo-multi] [--undo]
+        //     [--demo-strokes] [--demo-timeline] [--perf-play] [--demo-fill] [--demo-dock] [--demo-shortcuts] [--demo-multi]
+        //     [--demo-save=<abs path>] [--demo-new] [--demo-recovery --recovery-dir=<abs dir>] [--undo]
         foreach (var arg in OS.GetCmdlineUserArgs())
             if (arg.StartsWith("--screenshot=")) CallDeferred(MethodName.RunDevScript, arg["--screenshot=".Length..]);
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == NotificationWMCloseRequest && _files is not null) _files.RequestQuit(() => _shell.SaveLayoutNow());
     }
 
     public override void _ExitTree()
@@ -70,6 +93,14 @@ public partial class Main : Control
         void Add(StringName id, string name, string category, System.Action run, Func<bool>? enabled = null, bool echo = false,
             Func<bool>? isChecked = null, string? group = null) =>
             ActionRegistry.Add(new AppAction(id, name, category, run, enabled ?? Doc, Echo: echo, Checked: isChecked, Group: group));
+
+        bool Idle() => !a.IsStroking && !_files.IsBusy;
+        Add(Shortcuts.FileNew, "New…", "File", () => _files.New(), Idle, group: "doc");
+        Add(Shortcuts.FileOpen, "Open…", "File", () => _files.Open(), Idle, group: "doc");
+        Add(Shortcuts.FileSave, "Save", "File", () => _ = _files.Save(), () => Idle() && a.Document is not null, group: "save");
+        Add(Shortcuts.FileSaveAs, "Save As…", "File", () => _ = _files.SaveAs(), () => Idle() && a.Document is not null, group: "save");
+        Add(Shortcuts.FileImport, "Import image as layer…", "File", () => _files.ImportImage(), () => Idle() && a.Document is not null, group: "import");
+        Add(Shortcuts.FileQuit, "Quit", "File", () => _files.RequestQuit(() => _shell.SaveLayoutNow()), () => true, group: "quit");
 
         Add(Shortcuts.Undo, "Undo", "Edit", () => a.Undo(), () => Doc() && a.History.CanUndo, echo: true, group: "history");
         Add(Shortcuts.Redo, "Redo", "Edit", () => a.Redo(), () => Doc() && a.History.CanRedo, echo: true, group: "history");
@@ -130,7 +161,7 @@ public partial class Main : Control
         string size = doc is null ? "—" : $"{doc.Width}×{doc.Height}";
         string undo = _app.History.NextUndoName is { } n ? $"undo: {n} ({_app.History.UndoCount})" : "nothing to undo";
         string layers = _app.SelectedLayers.Count > 1 ? $"{_app.SelectedLayers.Count} layers selected (active: {_app.ActiveLayer?.Name})" : $"layer {_app.ActiveLayer?.Name ?? "—"}";
-        _status.Text =
+        _status.Text = (_files?.BusyText is { } busy ? $" {busy}   |  " : "") +
             $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · {layers} · " +
             $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")} · {undo}   |   " +
             $"{size} · {_canvas.Zoom * 100f:0.#}% · {Mathf.RadToDeg(_canvas.RotationRadians):0.#}° · " +
@@ -163,9 +194,15 @@ public partial class Main : Control
         if (Array.IndexOf(args, "--demo-timeline") >= 0) await DrawDemoTimeline();
         if (Array.IndexOf(args, "--perf-play") >= 0) await RunPerfPlayback();
         if (Array.IndexOf(args, "--demo-fill") >= 0) await DemoFill();
+        // File demos last, so they save / recover whatever the demos above made.
+        foreach (var arg in args)
+            if (arg.StartsWith("--demo-save=")) await DemoSave(arg["--demo-save=".Length..]);
+        if (Array.IndexOf(args, "--demo-recovery") >= 0) await DemoRecovery();
+        if (Array.IndexOf(args, "--demo-new") >= 0) await DemoNew();
         if (Array.IndexOf(args, "--perf") >= 0) await RunPerfStrokes();
         if (Array.IndexOf(args, "--undo") >= 0) _app.Undo();
 
+        while (_files.IsBusy) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame); // e.g. a file given on the command line
         _shell.SaveLayoutNow(); // no-op unless --keep-settings
         for (int i = 0; i < 3; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
         var err = GetViewport().GetTexture().GetImage().SavePng(screenshotPath);
@@ -296,6 +333,74 @@ public partial class Main : Control
         var edit = _shell.Menu.GetChild<PopupMenu>(0);
         edit.Position = (Vector2I)(_shell.Menu.GetGlobalRect().Position + new Vector2(4, _shell.Menu.Size.Y));
         edit.Popup();
+    }
+
+    /// <summary>
+    /// Save / reopen through the real paths (background save, then Open): every frame's composite must be identical
+    /// after the round trip, and the document clean right after saving. Prints sizes and timings.
+    /// </summary>
+    private async Task DemoSave(string path)
+    {
+        var doc = _app.Document!;
+        var before = Enumerable.Range(0, doc.FrameCount).Select(f => CompositeFrame(doc, f)).ToList();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        bool saved = await _files.SaveToAsync(path);
+        double saveMs = sw.Elapsed.TotalMilliseconds;
+        bool cleanAfterSave = !_app.History.IsDirty;
+        sw.Restart();
+        bool opened = await _files.OpenPathAsync(path);
+        double loadMs = sw.Elapsed.TotalMilliseconds;
+        var reopened = _app.Document!;
+        bool same = !ReferenceEquals(reopened, doc) && reopened.FrameCount == before.Count
+            && Enumerable.Range(0, before.Count).All(f => before[f].AsSpan().SequenceEqual(CompositeFrame(reopened, f)));
+        GD.Print($"roundtrip: saved {saved} (clean after save {cleanAfterSave}, {new System.IO.FileInfo(path).Length / 1024} KiB, {saveMs:0} ms) · " +
+                 $"opened {opened} ({loadMs:0} ms) · {before.Count} frames identical: {same} · title '{GetWindow().Title}'");
+    }
+
+    private static uint[] CompositeFrame(Gopaint.Core.Model.Document doc, int frame)
+    {
+        var coords = doc.CanvasTiles.ToArray();
+        var all = new uint[coords.Length * Gopaint.Core.Imaging.Tile.PixelCount];
+        for (int i = 0; i < coords.Length; i++)
+            Gopaint.Core.Model.FrameCompositor.CompositeTile(doc, frame, coords[i],
+                all.AsSpan(i * Gopaint.Core.Imaging.Tile.PixelCount, Gopaint.Core.Imaging.Tile.PixelCount));
+        return all;
+    }
+
+    /// <summary>
+    /// File → New on a document with unsaved changes: the "save changes?" prompt must appear; "Don't save" then opens
+    /// the New dialog, which is left open for the screenshot.
+    /// </summary>
+    private async Task DemoNew()
+    {
+        _app.AddLayer(); // unsaved change
+        ActionRegistry.Run(Shortcuts.FileNew);
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        bool prompted = _files.UnsavedDialog.Visible;
+        _files.UnsavedDialog.EmitSignal(AcceptDialog.SignalName.CustomAction, "discard");
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        GD.Print($"new: unsaved prompt shown {prompted} · New dialog shown after Don't save {_files.NewDialog.Visible}");
+    }
+
+    /// <summary>
+    /// Crash recovery with a scratch <c>--recovery-dir</c>: an unsaved change is autosaved, the app "restarts" (a fresh
+    /// document), the restore prompt must appear, and restoring must bring the change back as an unsaved document.
+    /// </summary>
+    private async Task DemoRecovery()
+    {
+        _app.AddLayer();
+        _app.SetLayerProperties(_app.ActiveLayer!, p => p with { Name = "Recovered layer" });
+        var names = string.Join(",", _app.Document!.Layers.Select(l => l.Name));
+        bool wrote = await _files.AutosaveNow();
+        bool again = await _files.AutosaveNow(); // nothing new since: must not write again
+        _app.OpenDocument(new NewDocumentSettings().Build()); // as if the app started again
+        bool offered = _files.OfferRecovery();
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        bool shown = _files.RestoreDialog.Visible;
+        bool restored = await _files.RestoreRecoveryAsync();
+        var after = string.Join(",", _app.Document!.Layers.Select(l => l.Name));
+        GD.Print($"recovery: autosaved {wrote} (second time {again}) · prompt offered {offered} shown {shown} · restored {restored} · " +
+                 $"layers match {after == names} ({after}) · unsaved {_app.History.IsDirty}");
     }
 
     /// <summary>Multi-select Shapes + Ink (as Ctrl+click would), hide/show them, then merge them with the menu action.</summary>

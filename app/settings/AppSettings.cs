@@ -50,6 +50,8 @@ public sealed class AppSettings
     public int Version { get; set; } = CurrentVersion;
     public Dictionary<string, List<BindingData>> Bindings { get; set; } = new();
     public LayoutData? Layout { get; set; }
+    /// <summary>Recently opened or saved <c>.gopaint</c> files, newest first.</summary>
+    public List<string> RecentFiles { get; set; } = new();
 
     public static bool Ephemeral { get; set; }
 

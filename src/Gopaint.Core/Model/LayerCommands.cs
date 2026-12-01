@@ -25,6 +25,34 @@ public sealed class AddLayerCommand : ICommand
     public long MemoryBytes => 0; // duplicated tiles are shared with the source
     public Layer Layer { get; }
 
+    /// <summary>
+    /// A new raster layer at stack position <paramref name="index"/> holding an image, keyed at <paramref name="frame"/>
+    /// (earlier frames show nothing). <paramref name="straightPixels"/> is a <paramref name="width"/> × <paramref name="height"/>
+    /// straight-alpha RGBA image; it is centred on the canvas and cropped to it.
+    /// </summary>
+    public static AddLayerCommand FromImage(Document doc, int index, string name, ReadOnlySpan<uint> straightPixels,
+        int width, int height, int frame)
+    {
+        if (width <= 0 || height <= 0 || straightPixels.Length < width * height) throw new ArgumentException("Bad image size.", nameof(straightPixels));
+        var layer = new RasterLayer(doc.NewLayerId(), name);
+        var grid = new SparseTileGrid();
+        int ox = (doc.Width - width) / 2, oy = (doc.Height - height) / 2;
+        var area = new PixelRect(ox, oy, width, height).Intersect(doc.Bounds);
+        if (!area.IsEmpty)
+        {
+            // Copy the visible part row by row so tiles never spill outside the canvas.
+            var rows = new uint[area.Width * area.Height];
+            for (int y = 0; y < area.Height; y++)
+                straightPixels.Slice((area.Y - oy + y) * width + (area.X - ox), area.Width).CopyTo(rows.AsSpan(y * area.Width, area.Width));
+            grid.WriteStraightPixels(area.X, area.Y, area.Width, area.Height, rows);
+            foreach (var c in grid.Coords.ToList()) grid.CaptureTile(c); // freeze: undo snapshots may share them
+        }
+        var cel = new RasterCel(doc.NewCelId(), grid);
+        layer.Track.AddCel(cel);
+        layer.Track.SetKey(Math.Max(0, frame), cel.Id);
+        return new AddLayerCommand(doc, index, layer, "Import image");
+    }
+
     /// <summary>A new empty raster layer at stack position <paramref name="index"/>, with a drawing on frame 0.</summary>
     public static AddLayerCommand NewRaster(Document doc, int index, string name)
     {

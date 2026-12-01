@@ -33,6 +33,10 @@ public sealed class CommandHistory
     private readonly LinkedList<ICommand> _undo = new();
     private readonly Stack<ICommand> _redo = new();
     private long _undoBytes;
+    // Dirty tracking: every recorded step has a state id; the document state is the id of the newest undo step.
+    private readonly Dictionary<ICommand, long> _stateIds = new(ReferenceEqualityComparer.Instance);
+    private long _nextStateId = 1, _savedState;
+    private long _baseState; // the state below the oldest undo step (changes when old steps are trimmed)
 
     public CommandHistory(int maxSteps = 200, long maxBytes = 1L << 30)
     {
@@ -48,6 +52,33 @@ public sealed class CommandHistory
     public int UndoCount => _undo.Count;
     public int RedoCount => _redo.Count;
     public string? NextUndoName => _undo.Last?.Value.Name;
+
+    private long CurrentState => _undo.Last is { } n ? _stateIds[n.Value] : _baseState;
+
+    /// <summary>True when the document differs from the state recorded by <see cref="MarkSaved"/> (initially: the empty history).</summary>
+    public bool IsDirty => CurrentState != _savedState;
+
+    /// <summary>Records the current state as saved (after writing the file).</summary>
+    public void MarkSaved() => MarkSaved(CurrentState);
+
+    /// <summary>
+    /// Identifies the current document state. Take it when capturing a snapshot for a background save and pass it to
+    /// <see cref="MarkSaved(long)"/> when the save finishes, so edits made meanwhile still count as unsaved.
+    /// </summary>
+    public long StateToken => CurrentState;
+
+    public void MarkSaved(long stateToken)
+    {
+        _savedState = stateToken;
+        Changed?.Invoke();
+    }
+
+    /// <summary>Marks the document as differing from anything on disk (e.g. restored from a recovery copy).</summary>
+    public void MarkUnsaved()
+    {
+        _savedState = -1;
+        Changed?.Invoke();
+    }
     public string? NextRedoName => _redo.Count > 0 ? _redo.Peek().Name : null;
 
     /// <summary>Raised after any execute / undo / redo / trim.</summary>
@@ -63,13 +94,16 @@ public sealed class CommandHistory
         command.Do();
         if (mergeWithPrevious && _redo.Count == 0 && _undo.Last?.Value is IMergeableCommand last && last.TryMerge(command))
         {
+            _stateIds[last] = _nextStateId++; // the step now ends in a different state
             _undoBytes += command.MemoryBytes;
             Trim();
             Changed?.Invoke();
             return;
         }
+        foreach (var r in _redo) _stateIds.Remove(r);
         _redo.Clear();
         _undo.AddLast(command);
+        _stateIds[command] = _nextStateId++;
         _undoBytes += command.MemoryBytes;
         Trim();
         Changed?.Invoke();
@@ -93,7 +127,7 @@ public sealed class CommandHistory
     public bool Rollback()
     {
         if (!Undo()) return false;
-        _redo.Pop();
+        _stateIds.Remove(_redo.Pop());
         Changed?.Invoke();
         return true;
     }
@@ -112,8 +146,12 @@ public sealed class CommandHistory
 
     public void Clear()
     {
+        bool dirty = IsDirty; // the document itself doesn't change: keep clean/dirty as it was
         _undo.Clear();
         _redo.Clear();
+        _stateIds.Clear();
+        _baseState = _nextStateId++;
+        _savedState = dirty ? -1 : _baseState;
         _undoBytes = 0;
         Changed?.Invoke();
     }
@@ -124,6 +162,8 @@ public sealed class CommandHistory
         while (_undo.Count > 1 && (_undo.Count > MaxSteps || _undoBytes > MaxBytes))
         {
             _undoBytes -= _undo.First!.Value.MemoryBytes;
+            _baseState = _stateIds[_undo.First.Value]; // undoing everything left now ends here, not at the start
+            _stateIds.Remove(_undo.First.Value);
             _undo.RemoveFirst();
         }
     }

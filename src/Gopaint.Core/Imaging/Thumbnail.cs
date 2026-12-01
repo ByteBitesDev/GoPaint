@@ -5,6 +5,26 @@ namespace Gopaint.Core.Imaging;
 /// <summary>Small previews of a grid (layer thumbnails): box-filtered, so thin lines fade instead of vanishing.</summary>
 public static class Thumbnail
 {
+    /// <summary>
+    /// The visible picture of <paramref name="frame"/> fitted into <paramref name="maxW"/> × <paramref name="maxH"/>
+    /// (premultiplied RGBA, row-major; size from <see cref="FitSize"/>).
+    /// </summary>
+    public static (uint[] Pixels, int W, int H) RenderFrame(Model.Document doc, int frame, int maxW, int maxH)
+    {
+        var coords = doc.CanvasTiles.ToArray();
+        var tiles = new Tile?[coords.Length];
+        Parallel.For(0, coords.Length, i =>
+        {
+            var t = new Tile();
+            Model.FrameCompositor.CompositeTile(doc, frame, coords[i], t.WritablePixels);
+            if (!t.IsFullyTransparent()) tiles[i] = t;
+        });
+        var grid = new SparseTileGrid();
+        for (int i = 0; i < coords.Length; i++) if (tiles[i] is { } t) grid.SetTile(coords[i], t);
+        var (w, h) = FitSize(doc.Width, doc.Height, maxW, maxH);
+        return (Render(grid, doc.Width, doc.Height, w, h), w, h);
+    }
+
     /// <summary>Fits a <paramref name="docW"/> × <paramref name="docH"/> canvas into <paramref name="maxW"/> × <paramref name="maxH"/>, keeping its aspect.</summary>
     public static (int W, int H) FitSize(int docW, int docH, int maxW, int maxH)
     {

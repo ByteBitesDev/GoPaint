@@ -390,6 +390,17 @@ public partial class AppState : Node
         ExecuteMacro(MultiLayerEdits.SetProperties(doc, _selection.ToList(), p => p with { Visible = show }, show ? "Show layers" : "Hide layers"));
     }
 
+    /// <summary>Adds an image as a new layer above the active one, keyed at the current frame; it becomes active.</summary>
+    public void ImportImageLayer(uint[] straightPixels, int width, int height, string name)
+    {
+        if (IsStroking || Document is not { } doc) return;
+        StopPlayback();
+        int index = ActiveLayer is null ? doc.Layers.Count : doc.IndexOf(ActiveLayer) + 1;
+        var command = AddLayerCommand.FromImage(doc, index, name, straightPixels, width, height, CurrentFrame);
+        Execute(command);
+        SetActiveLayer((RasterLayer)command.Layer);
+    }
+
     /// <summary>Changes several layers' settings as one undo step.</summary>
     public void SetPropertiesOf(IReadOnlyCollection<Layer> layers, Func<LayerProperties, LayerProperties> change, string name)
     {

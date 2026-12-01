@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
@@ -12,7 +13,11 @@ namespace Gopaint.App.Shell;
 /// </summary>
 public partial class MainMenu : MenuBar
 {
-    private static readonly string[] Menus = { "Edit", "Tools", "Layer", "Frame", "View" };
+    private static readonly string[] Menus = { "File", "Edit", "Tools", "Layer", "Frame", "View" };
+
+    /// <summary>File → Open Recent: the list to show and what picking one does (set by <see cref="Main"/>).</summary>
+    public static Func<IReadOnlyList<string>>? RecentFiles { get; set; }
+    public static Action<string>? OpenRecent { get; set; }
     private const int PanelIdBase = 10000, DockIdBase = 20000;
 
     private readonly DockShell _shell;
@@ -39,8 +44,9 @@ public partial class MainMenu : MenuBar
             if (group is not null && GroupOf(action) != group) { menu.AddSeparator(); ids.Add(null); }
             group = GroupOf(action);
             AddActionItem(menu, ids, action);
+            if (action.Id == Shortcuts.FileOpen) AddRecentSubmenu(menu, ids);
         }
-        menu.IdPressed += id => ActionRegistry.Run(ids[(int)id]!);
+        menu.IdPressed += id => { if (ids[(int)id] is { } action) ActionRegistry.Run(action); }; // null: the Open Recent submenu item
         menu.AboutToPopup += () => RefreshItems(menu, ids);
         _items[menu] = ids;
         AddChild(menu);
@@ -73,6 +79,24 @@ public partial class MainMenu : MenuBar
             }
             else menu.SetItemShortcut(i, null!, false);
         }
+    }
+
+    private static void AddRecentSubmenu(PopupMenu menu, List<StringName?> ids)
+    {
+        var recent = new PopupMenu { Name = "Recent" };
+        menu.AddChild(recent);
+        menu.AddSubmenuNodeItem("Open Recent", recent, ids.Count);
+        ids.Add(null);
+        var paths = new List<string>();
+        recent.AboutToPopup += () =>
+        {
+            recent.Clear();
+            paths.Clear();
+            paths.AddRange(RecentFiles?.Invoke() ?? Array.Empty<string>());
+            for (int i = 0; i < paths.Count; i++) recent.AddItem($"{System.IO.Path.GetFileNameWithoutExtension(paths[i])}   —   {paths[i]}", i);
+            if (paths.Count == 0) { recent.AddItem("(no recent files)", -1); recent.SetItemDisabled(0, true); }
+        };
+        recent.IdPressed += id => { if (id >= 0 && id < paths.Count) OpenRecent?.Invoke(paths[(int)id]); };
     }
 
     private void AddWindowMenu()

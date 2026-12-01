@@ -13,6 +13,12 @@ namespace Gopaint.App;
 /// </summary>
 public static class Shortcuts
 {
+    public static readonly StringName FileNew = "gp_file_new";
+    public static readonly StringName FileOpen = "gp_file_open";
+    public static readonly StringName FileSave = "gp_file_save";
+    public static readonly StringName FileSaveAs = "gp_file_save_as";
+    public static readonly StringName FileImport = "gp_file_import";
+    public static readonly StringName FileQuit = "gp_file_quit";
     public static readonly StringName Undo = "gp_undo";
     public static readonly StringName Redo = "gp_redo";
     public static readonly StringName ToolBrush = "gp_tool_brush";
@@ -60,6 +66,12 @@ public static class Shortcuts
 
     private static readonly Dictionary<StringName, InputEvent[]> Defaults = new()
     {
+        [FileNew] = new[] { Key(Godot.Key.N, ctrl: true) },
+        [FileOpen] = new[] { Key(Godot.Key.O, ctrl: true) },
+        [FileSave] = new[] { Key(Godot.Key.S, ctrl: true) },
+        [FileSaveAs] = new[] { Key(Godot.Key.S, ctrl: true, shift: true) },
+        [FileImport] = new[] { Key(Godot.Key.I, ctrl: true, shift: true) },
+        [FileQuit] = new[] { Key(Godot.Key.Q, ctrl: true) },
         [Undo] = new[] { Key(Godot.Key.Z, ctrl: true) },
         [Redo] = new[] { Key(Godot.Key.Z, ctrl: true, shift: true), Key(Godot.Key.Y, ctrl: true) },
         [ToolBrush] = new[] { Key(Godot.Key.B) },

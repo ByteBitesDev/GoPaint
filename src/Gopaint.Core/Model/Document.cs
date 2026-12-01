@@ -88,6 +88,10 @@ public sealed class Document
 
     internal void RaiseTimelineChanged(Layer? layer) => TimelineChanged?.Invoke(new TimelineChangedEventArgs(layer));
 
+    /// <summary>Next ids to hand out — saved in files so ids stay unique after loading.</summary>
+    internal int NextCelIdValue { get => _nextCelId; set => _nextCelId = value; }
+    internal int NextLayerIdValue { get => _nextLayerId; set => _nextLayerId = value; }
+
     internal CelId NewCelId() => new(_nextCelId++);
 
     internal LayerId NewLayerId() => new(_nextLayerId++);

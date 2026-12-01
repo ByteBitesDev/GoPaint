@@ -28,7 +28,7 @@ public static class ActionRegistry
     private static readonly List<AppAction> Actions = new();
 
     /// <summary>Category order for menus and the Shortcuts dialog.</summary>
-    public static readonly string[] Categories = { "Edit", "Tools", "Layer", "Frame", "View", "Canvas", "Window" };
+    public static readonly string[] Categories = { "File", "Edit", "Tools", "Layer", "Frame", "View", "Canvas", "Window" };
 
     public static IReadOnlyList<AppAction> All => Actions;
 

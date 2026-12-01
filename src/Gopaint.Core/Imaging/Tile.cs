@@ -19,6 +19,13 @@ public sealed class Tile
 
     private Tile(uint[] data) => _data = data;
 
+    /// <summary>A frozen tile that takes ownership of <paramref name="pixels"/> (exactly <see cref="PixelCount"/> long).</summary>
+    internal static Tile FromPixels(uint[] pixels)
+    {
+        if (pixels.Length != PixelCount) throw new ArgumentException("Wrong tile size.", nameof(pixels));
+        return new Tile(pixels).Freeze();
+    }
+
     /// <summary>True once shared; mutating a frozen tile is a bug.</summary>
     public bool IsFrozen { get; private set; }
 
