@@ -8,9 +8,10 @@ namespace Gopaint.App.Tools;
 /// Turns pointer events (already in document space) into a <see cref="StrokeSession"/> for the brush or eraser,
 /// and hands the finished stroke to the history.
 /// <para>
-/// On a frame where the layer shows nothing, pen-down first creates a drawing keyed at that frame (a history step,
-/// so the live preview sees it); the caller merges the stroke into that step, or rolls it back if the stroke
-/// changed nothing (see <see cref="CreatedDrawing"/>).
+/// On a frame where the layer shows nothing — or, with auto-key on, a frame holding an earlier drawing — pen-down
+/// first creates a drawing keyed at that frame (a history step, so the live preview sees it; see
+/// <see cref="TrackEditCommand.DrawingForStroke"/>); the caller merges the stroke into that step, or rolls it back
+/// if the stroke changed nothing (see <see cref="CreatedDrawing"/>).
 /// </para>
 /// <para>
 /// Pen-down quirk: mouse-button events carry no pressure, so the press position is held back and emitted with
@@ -36,7 +37,7 @@ public sealed class BrushTool
         if (_app.Document is not { } doc || _app.ActiveRaster is not { IsVisibleInTree: true } layer) return false;
         _app.StopPlayback();
         CreatedDrawing = false;
-        if (TrackEditCommand.DrawingForStroke(doc, layer, _app.CurrentFrame) is { } newDrawing)
+        if (TrackEditCommand.DrawingForStroke(doc, layer, _app.CurrentFrame, _app.AutoKey) is { } newDrawing)
         {
             _app.Execute(newDrawing);
             CreatedDrawing = true;

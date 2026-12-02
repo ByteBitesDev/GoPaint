@@ -57,6 +57,9 @@ public static class Shortcuts
     public static readonly StringName KeyNext = "gp_key_next";
     public static readonly StringName PlayToggle = "gp_play_toggle";
     public static readonly StringName OnionToggle = "gp_onion_toggle";
+    public static readonly StringName AutoKeyToggle = "gp_autokey_toggle";
+    public static readonly StringName AutoKeyBlank = "gp_autokey_blank";
+    public static readonly StringName AutoKeyDuplicate = "gp_autokey_duplicate";
     public static readonly StringName DrawingNew = "gp_drawing_new";
     public static readonly StringName DrawingDuplicate = "gp_drawing_duplicate";
     public static readonly StringName FrameInsert = "gp_frame_insert";
@@ -119,6 +122,9 @@ public static class Shortcuts
         [KeyNext] = new[] { Key(Godot.Key.Period, alt: true) },
         [PlayToggle] = new[] { Key(Godot.Key.Enter), Key(Godot.Key.KpEnter) },
         [OnionToggle] = new[] { Key(Godot.Key.O) },
+        [AutoKeyToggle] = new[] { Key(Godot.Key.K) },
+        [AutoKeyBlank] = new InputEvent[0],
+        [AutoKeyDuplicate] = new InputEvent[0],
         [DrawingNew] = new[] { Key(Godot.Key.F7) },
         [DrawingDuplicate] = new[] { Key(Godot.Key.F6) },
         [FrameInsert] = new[] { Key(Godot.Key.Equal) },

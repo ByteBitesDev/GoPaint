@@ -20,6 +20,7 @@ public partial class TimelinePanel : PanelContainer
     private Label _frameLabel = null!;
     private SpinBox _fps = null!, _length = null!, _onionBack = null!, _onionForward = null!;
     private CheckBox _onion = null!;
+    private OptionButton _autoKey = null!;
     private bool _syncing; // set while pushing state into widgets, so their signals don't echo back as commands
 
     /// <summary>For dev automation.</summary>
@@ -79,6 +80,21 @@ public partial class TimelinePanel : PanelContainer
         bar.AddChild(_onionBack);
         bar.AddChild(new Label { Text = "ahead" });
         bar.AddChild(_onionForward);
+
+        bar.AddChild(new VSeparator());
+        _autoKey = new OptionButton
+        {
+            FocusMode = FocusModeEnum.None,
+            TooltipText = "Auto-key: what painting on a frame that holds an earlier drawing does  (K toggles)\n" +
+                "Off: edits the held drawing (it changes everywhere it shows)\n" +
+                "Blank: starts a new empty drawing on this frame\n" +
+                "Duplicate: starts a copy of the held drawing on this frame",
+        };
+        _autoKey.AddItem("Auto-key: off", (int)AutoKeyMode.Off);
+        _autoKey.AddItem("Auto-key: blank", (int)AutoKeyMode.Blank);
+        _autoKey.AddItem("Auto-key: duplicate", (int)AutoKeyMode.Duplicate);
+        _autoKey.ItemSelected += i => { if (!_syncing) _app.SetAutoKey((AutoKeyMode)_autoKey.GetItemId((int)i)); };
+        bar.AddChild(_autoKey);
 
         bar.AddChild(new VSeparator());
         bar.AddChild(MakeButton("New drawing", "New empty drawing on the active layer  (F7)\n" +
@@ -169,6 +185,7 @@ public partial class TimelinePanel : PanelContainer
             _onionBack.Value = _app.OnionBack;
             _onionForward.Value = _app.OnionForward;
             _onionBack.Editable = _onionForward.Editable = _app.OnionEnabled;
+            _autoKey.Select(_autoKey.GetItemIndex((int)_app.AutoKey));
         }
         finally { _syncing = false; }
 

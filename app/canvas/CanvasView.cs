@@ -238,7 +238,9 @@ public partial class CanvasView : Control
         var cels = show
             ? OnionSkin.Neighbours(_app.ActiveRaster!.Track, _app.CurrentFrame, _app.OnionBack, _app.OnionForward, _document.FrameCount)
             : new List<OnionCel>();
-        _onion.Show(_document, cels);
+        // The onion sits under the active drawing: where it has pixels (e.g. lines a duplicate shares with the
+        // drawing it came from) they keep their own colour instead of being tinted.
+        _onion.Show(_document, cels, show ? _app.ActiveRaster!.Track.CelAt(_app.CurrentFrame) : null);
     }
 
     public override void _Process(double delta) => RefreshStrokePreview();

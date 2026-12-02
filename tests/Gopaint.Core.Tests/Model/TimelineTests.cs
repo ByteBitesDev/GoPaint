@@ -233,6 +233,105 @@ public class TimelineTests
         Assert.False(history.CanRedo);
     }
 
+    // ---------------------------------------------------------------- auto-key
+
+    [Fact]
+    public void AutoKeyOff_HeldFrame_EditsTheHeldDrawing()
+    {
+        var (doc, layer, _) = Doc(12, (0, "a"), (5, "b"));
+        Assert.Null(TrackEditCommand.DrawingForStroke(doc, layer, 3));
+        Assert.Null(TrackEditCommand.DrawingForStroke(doc, layer, 3, AutoKeyMode.Off));
+    }
+
+    [Theory]
+    [InlineData(AutoKeyMode.Blank)]
+    [InlineData(AutoKeyMode.Duplicate)]
+    public void AutoKey_OwnKeyFrame_EditsThatDrawing(AutoKeyMode mode)
+    {
+        var (doc, layer, _) = Doc(12, (0, "a"), (5, "b"));
+        Assert.Null(TrackEditCommand.DrawingForStroke(doc, layer, 0, mode));
+        Assert.Null(TrackEditCommand.DrawingForStroke(doc, layer, 5, mode));
+    }
+
+    [Theory]
+    [InlineData(AutoKeyMode.Off)]
+    [InlineData(AutoKeyMode.Blank)]
+    [InlineData(AutoKeyMode.Duplicate)]
+    public void AutoKey_BlankFrame_AlwaysNewEmptyDrawing(AutoKeyMode mode)
+    {
+        var (doc, layer, cels) = Doc(12, (0, "a"), (2, null));
+        var key = TrackEditCommand.DrawingForStroke(doc, layer, 4, mode)!;
+        Assert.Equal("New drawing", key.Name);
+        new CommandHistory().Execute(key);
+        Assert.Equal("0:a 2:- 4:new", Describe(layer, cels));
+        Assert.Equal(0, key.NewCel!.Grid.TileCount);
+    }
+
+    [Fact]
+    public void AutoKeyBlank_HeldFrame_KeysEmptyDrawing_OneUndoStep()
+    {
+        var (doc, layer, cels) = Doc(12, (0, "a"), (5, "b"));
+        var history = new CommandHistory();
+        history.Execute(Draw(doc, layer, 0, (20, 20), (300, 20))!);
+        var aTiles = cels["a"].Grid.Coords.Select(c => cels["a"].Grid.GetTile(c)).ToArray();
+
+        var key = TrackEditCommand.DrawingForStroke(doc, layer, 3, AutoKeyMode.Blank)!;
+        history.Execute(key);
+        Assert.Equal(0, key.NewCel!.Grid.TileCount);
+        history.Execute(Draw(doc, layer, 3, (20, 280), (300, 280))!, mergeWithPrevious: true);
+
+        Assert.Equal(2, history.UndoCount);
+        Assert.Equal("0:a 3:new 5:b", Describe(layer, cels));
+        Assert.Same(cels["a"], layer.Track.CelAt(2));
+        Assert.Same(key.NewCel, layer.Track.CelAt(4));
+        Assert.Equal(aTiles, cels["a"].Grid.Coords.Select(c => cels["a"].Grid.GetTile(c)).ToArray());
+        Assert.True(key.NewCel.Grid.TileCount > 0);
+
+        history.Undo();
+        Assert.Equal("0:a 5:b", Describe(layer, cels));
+        Assert.Equal(1, history.UndoCount);
+    }
+
+    [Fact]
+    public void AutoKeyDuplicate_HeldFrame_CopiesHeldDrawing()
+    {
+        var (doc, layer, cels) = Doc(12, (0, "a"), (5, "b"));
+        var history = new CommandHistory();
+        history.Execute(Draw(doc, layer, 0, (20, 20), (300, 20))!);
+        var a = cels["a"];
+        int aTileCount = a.Grid.TileCount;
+
+        var key = TrackEditCommand.DrawingForStroke(doc, layer, 3, AutoKeyMode.Duplicate)!;
+        Assert.Equal("Duplicate drawing", key.Name);
+        history.Execute(key);
+        Assert.Equal(0, key.MemoryBytes);
+        foreach (var c in a.Grid.Coords) Assert.Same(a.Grid.GetTile(c), key.NewCel!.Grid.GetTile(c));
+
+        history.Execute(Draw(doc, layer, 3, (20, 280), (300, 280))!, mergeWithPrevious: true);
+        Assert.Equal(2, history.UndoCount);
+        Assert.Equal("Brush stroke", history.NextUndoName);
+        Assert.Equal("0:a 3:new 5:b", Describe(layer, cels));
+        Assert.Equal(aTileCount, a.Grid.TileCount);
+        Assert.True(key.NewCel!.Grid.TileCount > aTileCount);
+
+        history.Undo();
+        Assert.Equal("0:a 5:b", Describe(layer, cels));
+        history.Redo();
+        Assert.Equal("0:a 3:new 5:b", Describe(layer, cels));
+        Assert.True(layer.Track.CelAt(4)!.Grid.TileCount > aTileCount);
+    }
+
+    [Fact]
+    public void AutoKey_Rollback_LeavesKeysAsTheyWere()
+    {
+        var (doc, layer, cels) = Doc(12, (0, "a"), (5, "b"));
+        var history = new CommandHistory();
+        history.Execute(TrackEditCommand.DrawingForStroke(doc, layer, 3, AutoKeyMode.Duplicate)!);
+        Assert.True(history.Rollback());
+        Assert.Equal("0:a 5:b", Describe(layer, cels));
+        Assert.False(history.CanUndo);
+    }
+
     // ---------------------------------------------------------------- timing
 
     [Fact]

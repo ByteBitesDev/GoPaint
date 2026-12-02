@@ -4,6 +4,18 @@ using Gopaint.Core.Painting;
 namespace Gopaint.Core.Model;
 
 /// <summary>
+/// What painting on a frame that holds an earlier drawing does (Krita's auto frame mode): edit the held drawing
+/// (Off), or key a new empty drawing (Blank) / a copy of the held one (Duplicate) on that frame first.
+/// See <see cref="TrackEditCommand.DrawingForStroke"/>.
+/// </summary>
+public enum AutoKeyMode
+{
+    Off,
+    Blank,
+    Duplicate,
+}
+
+/// <summary>
 /// One edit of a raster layer's exposure keys: replaces the whole key set, adds the cels it creates, retires cels
 /// no key shows any more (undo puts them back) and grows the document length when a key lands past the end.
 /// Do/Undo only swap references. Built by the static factories, which return null when the edit would change
@@ -118,16 +130,31 @@ public sealed class TrackEditCommand : IMergeableCommand
     // ---------------------------------------------------------------- factories
 
     /// <summary>
-    /// Where a stroke lands on a frame that shows nothing on <paramref name="layer"/> (a held blank or before its
-    /// first key): a new empty drawing keyed exactly at <paramref name="frame"/>. Null if something is shown there.
+    /// The drawing a stroke (or fill) at <paramref name="frame"/> needs before it can land, keyed exactly at
+    /// <paramref name="frame"/>; later keys never move. Null when the stroke should edit what is shown.
+    /// <list type="bullet">
+    /// <item>Frame shows nothing (a held blank or before the first key): a new empty drawing, whatever the mode.</item>
+    /// <item>Frame is a drawing's own key: null in every mode (the stroke edits that drawing).</item>
+    /// <item>Frame holds an earlier drawing: <paramref name="autoKey"/> decides — Off: null (the held drawing is
+    /// edited everywhere it shows); Blank: a new empty drawing; Duplicate: a copy of the held drawing (sharing its
+    /// tiles copy-on-write).</item>
+    /// </list>
     /// </summary>
-    public static TrackEditCommand? DrawingForStroke(Document doc, RasterLayer layer, int frame)
+    public static TrackEditCommand? DrawingForStroke(Document doc, RasterLayer layer, int frame, AutoKeyMode autoKey = AutoKeyMode.Off)
     {
-        if (frame < 0 || layer.Track.CelAt(frame) is not null) return null;
-        var cel = new RasterCel(doc.NewCelId(), new Imaging.SparseTileGrid());
-        var keys = CopyKeys(layer.Track);
+        if (frame < 0) return null;
+        var track = layer.Track;
+        var shown = track.CelAt(frame);
+        bool duplicate = false;
+        if (shown is not null)
+        {
+            if (autoKey == AutoKeyMode.Off || track.TryGetKey(frame, out _)) return null;
+            duplicate = autoKey == AutoKeyMode.Duplicate;
+        }
+        var cel = new RasterCel(doc.NewCelId(), duplicate ? shown!.Grid.Clone() : new Imaging.SparseTileGrid());
+        var keys = CopyKeys(track);
         keys[frame] = cel.Id;
-        return new TrackEditCommand(doc, layer, "New drawing", keys, cel, frame);
+        return new TrackEditCommand(doc, layer, duplicate ? "Duplicate drawing" : "New drawing", keys, cel, frame);
     }
 
     /// <summary>

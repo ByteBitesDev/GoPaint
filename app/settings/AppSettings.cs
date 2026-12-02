@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Godot;
 
 namespace Gopaint.App;
@@ -67,6 +68,12 @@ public sealed class AppSettings
     public ExportPrefs? Export { get; set; }
     /// <summary>ffmpeg chosen with "Locate ffmpeg…" (null: look on PATH).</summary>
     public string? FfmpegPath { get; set; }
+    /// <summary>Auto-key mode (painting on a held frame keys a new drawing); see <see cref="AppState.AutoKey"/>.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter<Gopaint.Core.Model.AutoKeyMode>))]
+    public Gopaint.Core.Model.AutoKeyMode AutoKey { get; set; } = Gopaint.Core.Model.AutoKeyMode.Off;
+    /// <summary>The mode the auto-key toggle switches on to (Blank or Duplicate).</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter<Gopaint.Core.Model.AutoKeyMode>))]
+    public Gopaint.Core.Model.AutoKeyMode AutoKeyOnMode { get; set; } = Gopaint.Core.Model.AutoKeyMode.Duplicate;
 
     public static bool Ephemeral { get; set; }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Godot;
 using Gopaint.Core.Imaging;
 using Gopaint.Core.Model;
@@ -12,6 +13,12 @@ namespace Gopaint.App.Canvas;
 /// compositing — cached by tile reference. Tiles are immutable once frozen, so a cached texture can never go
 /// stale; a stroke or undo swaps in new tile objects, which simply get new textures. Unused textures are freed
 /// on every <see cref="Show"/>.
+/// <para>
+/// The onion sits under the current drawing: each onion tile is drawn through a <c>CanvasTexture</c> whose normal
+/// channel is the current drawing's tile at the same spot (a transparent pixel where it has none), and the shader
+/// hides the onion where that tile has alpha. A tile the current drawing shares with the onion drawing (an untouched
+/// part of a duplicate) is skipped outright.
+/// </para>
 /// </summary>
 public sealed class OnionDisplay : IDisposable
 {
@@ -29,6 +36,9 @@ public sealed class OnionDisplay : IDisposable
     private readonly Shader _shader;
     private readonly List<Slot> _slots = new();
     private readonly Dictionary<Tile, Rid> _textures = new(ReferenceEqualityComparer.Instance);
+    /// <summary>(onion tile, current drawing's tile or null) → CanvasTexture pairing their textures.</summary>
+    private readonly Dictionary<(Tile Onion, Tile? Cover), Rid> _pairs = new(PairComparer.Instance);
+    private Rid _transparent;
     private readonly byte[] _bytes = new byte[Tile.PixelCount * 4];
     private RenderingServer.CanvasItemTextureFilter _filter = RenderingServer.CanvasItemTextureFilter.Linear;
 
@@ -49,8 +59,11 @@ public sealed class OnionDisplay : IDisposable
         }
     }
 
-    /// <summary>Shows exactly <paramref name="cels"/> (pass an empty list to hide the onion skin).</summary>
-    public void Show(Document doc, IReadOnlyList<OnionCel> cels)
+    /// <summary>
+    /// Shows exactly <paramref name="cels"/> (pass an empty list to hide the onion skin), under
+    /// <paramref name="current"/> — the active layer's drawing on this frame, if any.
+    /// </summary>
+    public void Show(Document doc, IReadOnlyList<OnionCel> cels, RasterCel? current)
     {
         long t0 = Dev.DevStats.Start();
         while (_slots.Count < cels.Count) _slots.Add(NewSlot());
@@ -60,6 +73,7 @@ public sealed class OnionDisplay : IDisposable
         order.Sort((a, b) => Math.Abs(b.Step).CompareTo(Math.Abs(a.Step)));
 
         var used = new HashSet<Tile>(ReferenceEqualityComparer.Instance);
+        var usedPairs = new HashSet<(Tile, Tile?)>(PairComparer.Instance);
         for (int i = 0; i < _slots.Count; i++)
         {
             var slot = _slots[i];
@@ -74,11 +88,23 @@ public sealed class OnionDisplay : IDisposable
             {
                 var visible = coord.PixelBounds.Intersect(doc.Bounds);
                 if (visible.IsEmpty || onion.Cel.Grid.GetTile(coord) is not { } tile) continue;
+                var cover = current?.Grid.GetTile(coord);
+                if (ReferenceEquals(tile, cover)) continue; // same pixels: fully under the current drawing
                 used.Add(tile);
+                if (cover is not null) used.Add(cover);
+                usedPairs.Add((tile, cover));
                 var dest = new Rect2(visible.X, visible.Y, visible.Width, visible.Height);
                 var src = new Rect2(visible.X - coord.X * Tile.Size, visible.Y - coord.Y * Tile.Size, visible.Width, visible.Height);
-                RenderingServer.CanvasItemAddTextureRectRegion(slot.Item, dest, TextureFor(tile), src);
+                RenderingServer.CanvasItemAddTextureRectRegion(slot.Item, dest, PairFor(tile, cover), src);
             }
+        }
+
+        var stalePairs = new List<(Tile, Tile?)>();
+        foreach (var pair in _pairs.Keys) if (!usedPairs.Contains(pair)) stalePairs.Add(pair);
+        foreach (var pair in stalePairs)
+        {
+            RenderingServer.FreeRid(_pairs[pair]);
+            _pairs.Remove(pair);
         }
 
         var stale = new List<Tile>();
@@ -102,6 +128,23 @@ public sealed class OnionDisplay : IDisposable
         return new Slot(item, material);
     }
 
+    private Rid PairFor(Tile tile, Tile? cover)
+    {
+        if (_pairs.TryGetValue((tile, cover), out var rid)) return rid;
+        rid = RenderingServer.CanvasTextureCreate();
+        RenderingServer.CanvasTextureSetChannel(rid, RenderingServer.CanvasTextureChannel.Diffuse, TextureFor(tile));
+        RenderingServer.CanvasTextureSetChannel(rid, RenderingServer.CanvasTextureChannel.Normal, cover is null ? Transparent() : TextureFor(cover));
+        _pairs[(tile, cover)] = rid;
+        return rid;
+    }
+
+    private Rid Transparent()
+    {
+        if (!_transparent.IsValid)
+            _transparent = RenderingServer.Texture2DCreate(Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[4]));
+        return _transparent;
+    }
+
     private Rid TextureFor(Tile tile)
     {
         if (_textures.TryGetValue(tile, out var rid)) return rid;
@@ -120,7 +163,21 @@ public sealed class OnionDisplay : IDisposable
             s.Material.Dispose();
         }
         _slots.Clear();
+        foreach (var rid in _pairs.Values) RenderingServer.FreeRid(rid);
+        _pairs.Clear();
         foreach (var rid in _textures.Values) RenderingServer.FreeRid(rid);
         _textures.Clear();
+        if (_transparent.IsValid) RenderingServer.FreeRid(_transparent);
+        _transparent = default;
+    }
+
+    /// <summary>Tiles compare by reference (frozen tiles are immutable, so the reference is the content).</summary>
+    private sealed class PairComparer : IEqualityComparer<(Tile Onion, Tile? Cover)>
+    {
+        public static readonly PairComparer Instance = new();
+        public bool Equals((Tile Onion, Tile? Cover) a, (Tile Onion, Tile? Cover) b) =>
+            ReferenceEquals(a.Onion, b.Onion) && ReferenceEquals(a.Cover, b.Cover);
+        public int GetHashCode((Tile Onion, Tile? Cover) p) =>
+            HashCode.Combine(RuntimeHelpers.GetHashCode(p.Onion), p.Cover is null ? 0 : RuntimeHelpers.GetHashCode(p.Cover));
     }
 }

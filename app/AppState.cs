@@ -77,6 +77,7 @@ public partial class AppState : Node
         AppSettings.Ephemeral = System.Array.Exists(args, a => a.StartsWith("--screenshot=")) && System.Array.IndexOf(args, "--keep-settings") < 0;
         Settings = AppSettings.Load();
         Settings.ApplyBindings();
+        AutoKey = Settings.AutoKey;
         // Deliver every tablet sample instead of one merged event per frame (blueprint: crisp strokes).
         Input.UseAccumulatedInput = false;
         // Video layers keep their frames as JPEG; Core decodes them through Godot's loader.
@@ -137,7 +138,8 @@ public partial class AppState : Node
 
     /// <summary>
     /// Fills the region at a document pixel on the active layer's drawing at the current frame with the foreground
-    /// colour. A frame where the layer shows nothing gets a new drawing first (one undo step with the fill).
+    /// colour. A frame where the layer shows nothing (or, with auto-key on, holds an earlier drawing) gets a new
+    /// drawing first (one undo step with the fill).
     /// Returns false when nothing was filled.
     /// </summary>
     public bool FillAt(int x, int y)
@@ -146,7 +148,7 @@ public partial class AppState : Node
             return false;
         StopPlayback();
         bool created = false;
-        if (TrackEditCommand.DrawingForStroke(doc, layer, CurrentFrame) is { } newDrawing)
+        if (TrackEditCommand.DrawingForStroke(doc, layer, CurrentFrame, AutoKey) is { } newDrawing)
         {
             Execute(newDrawing);
             created = true;
@@ -270,6 +272,27 @@ public partial class AppState : Node
         _playClock -= steps * frameTime;
         SetCurrentFrame((CurrentFrame + steps) % doc.FrameCount);
     }
+
+    /// <summary>
+    /// What painting on a frame that holds an earlier drawing does: edit it (Off) or key a new empty drawing /
+    /// a copy of it there first. App-wide and saved in the user's settings, not in the document.
+    /// </summary>
+    public AutoKeyMode AutoKey { get; private set; }
+
+    public void SetAutoKey(AutoKeyMode mode)
+    {
+        if (mode == AutoKey) return;
+        AutoKey = mode;
+        Settings.AutoKey = mode;
+        if (mode != AutoKeyMode.Off) Settings.AutoKeyOnMode = mode;
+        Settings.Save();
+        StateChanged?.Invoke();
+    }
+
+    /// <summary>Switches auto-key off, or back on in the mode it was last on in.</summary>
+    public void ToggleAutoKey() =>
+        SetAutoKey(AutoKey != AutoKeyMode.Off ? AutoKeyMode.Off :
+            Settings.AutoKeyOnMode == AutoKeyMode.Off ? AutoKeyMode.Duplicate : Settings.AutoKeyOnMode);
 
     public void SetOnion(bool? enabled = null, int? back = null, int? forward = null)
     {

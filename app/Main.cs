@@ -9,6 +9,7 @@ using Gopaint.App.Files;
 using Gopaint.App.Layers;
 using Gopaint.App.Shell;
 using Gopaint.Core.Painting;
+using AutoKeyMode = Gopaint.Core.Model.AutoKeyMode;
 
 namespace Gopaint.App;
 
@@ -75,7 +76,7 @@ public partial class Main : Control
         // Dev aid for automated checks, e.g.:
         //   godot --path . -- --screenshot=<file.png> [--zoom=4] [--rot=30] [--demo-layers] [--demo-merge[=N]] [--demo-drag]
         //     [--demo-strokes] [--demo-timeline] [--perf-play] [--demo-fill] [--demo-dock] [--demo-shortcuts] [--demo-multi]
-        //     [--demo-save=<abs path>] [--demo-new] [--demo-recovery --recovery-dir=<abs dir>] [--undo]
+        //     [--demo-autokey] [--demo-save=<abs path>] [--demo-new] [--demo-recovery --recovery-dir=<abs dir>] [--undo]
         foreach (var arg in OS.GetCmdlineUserArgs())
             if (arg.StartsWith("--screenshot=")) CallDeferred(MethodName.RunDevScript, arg["--screenshot=".Length..]);
     }
@@ -158,6 +159,11 @@ public partial class Main : Control
         Add(Shortcuts.FrameDelete, "Delete frame (hold shorter)", "Frame", a.DeleteFrame, echo: true, group: "edit");
         Add(Shortcuts.KeyRemove, "Remove key", "Frame", a.RemoveKey, group: "edit");
         Add(Shortcuts.OnionToggle, "Onion skin", "Frame", () => a.SetOnion(enabled: !a.OnionEnabled), isChecked: () => a.OnionEnabled, group: "onion");
+        Add(Shortcuts.AutoKeyToggle, "Auto-key", "Frame", a.ToggleAutoKey, () => true, isChecked: () => a.AutoKey != AutoKeyMode.Off, group: "autokey");
+        Add(Shortcuts.AutoKeyBlank, "Auto-key: blank drawing", "Frame", () => a.SetAutoKey(AutoKeyMode.Blank), () => true,
+            isChecked: () => a.AutoKey == AutoKeyMode.Blank, group: "autokey");
+        Add(Shortcuts.AutoKeyDuplicate, "Auto-key: duplicate drawing", "Frame", () => a.SetAutoKey(AutoKeyMode.Duplicate), () => true,
+            isChecked: () => a.AutoKey == AutoKeyMode.Duplicate, group: "autokey");
 
         Add(Shortcuts.ViewFit, "Fit canvas", "View", () => _canvas.ResetView(), () => a.Document is not null);
         Add(Shortcuts.View100, "Actual pixels (100%)", "View", () => _canvas.ZoomTo100(), () => a.Document is not null);
@@ -185,7 +191,8 @@ public partial class Main : Control
             (_exports?.BusyText is { } exporting ? $" {exporting}   |  " : "") +
             (_media?.BusyText is { } importing ? $" {importing}   |  " : "") +
             $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · {layers} · " +
-            $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")} · {undo}   |   " +
+            $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")}" +
+            (_app.AutoKey != AutoKeyMode.Off ? $" · auto-key {_app.AutoKey}" : "") + $" · {undo}   |   " +
             $"{size} · {_canvas.Zoom * 100f:0.#}% · {Mathf.RadToDeg(_canvas.RotationRadians):0.#}° · " +
             $"{Mathf.FloorToInt(_cursorDoc.X)}, {Mathf.FloorToInt(_cursorDoc.Y)}";
     }
@@ -217,6 +224,7 @@ public partial class Main : Control
         if (Array.IndexOf(args, "--demo-timeline") >= 0) await DrawDemoTimeline();
         if (Array.IndexOf(args, "--perf-play") >= 0) await RunPerfPlayback();
         if (Array.IndexOf(args, "--demo-fill") >= 0) await DemoFill();
+        if (Array.IndexOf(args, "--demo-autokey") >= 0) await DemoAutoKey();
         foreach (var arg in args)
             if (arg.StartsWith("--demo-media=")) await DemoMedia(arg["--demo-media=".Length..]);
         // File demos last, so they save / recover whatever the demos above made.
@@ -621,6 +629,58 @@ public partial class Main : Control
         _app.SetCurrentFrame(3); // drawing 3 (frames 4)
         GD.Print("timeline: " + string.Join(" ", ink.Track.Keys.Select(k => $"{k.Key + 1}:{(k.Value is { } c ? c.ToString() : "blank")}")) +
                  $" · length {doc.FrameCount} @ {doc.Fps} fps · undo: {_app.History.NextUndoName} ({_app.History.UndoCount})");
+    }
+
+    /// <summary>
+    /// Auto-key through the real input path: a held drawing on a new layer, then a stroke on a held frame in
+    /// Duplicate mode (copy keeps the held pixels), one in Blank mode (new cel holds only the stroke) and one with
+    /// auto-key off (edits the held drawing, no new key). Prints the keys and undo steps.
+    /// </summary>
+    private async Task DemoAutoKey()
+    {
+        var doc = _app.Document!;
+        var origin = _canvas.GetGlobalRect().Position;
+        Vector2 Screen(float docX, float docY) => origin + _canvas.ViewTransform * new Vector2(docX, docY);
+        static bool Painted(Gopaint.Core.Model.RasterCel? cel, int x, int y) => cel is not null && Gopaint.Core.Imaging.Rgba.A(cel.Grid.GetPixel(x, y)) > 0;
+
+        _app.StopPlayback();
+        if (doc.FrameCount < 8) _app.SetTiming(doc.Fps, 8);
+        _app.SetCurrentFrame(0);
+        _app.AddLayer(); // keyed at frame 1 with an empty drawing that holds to the end
+        var layer = _app.ActiveRaster!;
+        string Keys() => string.Join(",", layer.Track.KeyFrames.Select(f => f + 1));
+        _app.UpdateCurrentBrush(b => b with { Diameter = 18f, Hardness = 0.9f, Color = Gopaint.Core.Imaging.Rgba.Pack(40, 120, 220, 255) });
+        _app.SetAutoKey(AutoKeyMode.Off);
+        await Stroke(t => Screen(200 + t * 500, 120), _ => 1f, steps: 30); // the held drawing: a line at y 120
+        var held = layer.Track.CelAt(0)!;
+
+        _app.SetAutoKey(AutoKeyMode.Duplicate);
+        _app.SetCurrentFrame(3);
+        int u0 = _app.History.UndoCount;
+        await Stroke(t => Screen(200 + t * 500, 200), _ => 1f, steps: 30);
+        var dup = layer.Track.CelAt(3);
+        int dupSteps = _app.History.UndoCount - u0;
+        bool dupOk = dup is not null && !ReferenceEquals(dup, held) && Painted(dup, 450, 120) && Painted(dup, 450, 200) && !Painted(held, 450, 200);
+        string dupKeys = Keys();
+
+        _app.SetAutoKey(AutoKeyMode.Blank);
+        _app.SetCurrentFrame(6);
+        int u1 = _app.History.UndoCount;
+        await Stroke(t => Screen(200 + t * 500, 280), _ => 1f, steps: 30);
+        var blank = layer.Track.CelAt(6);
+        int blankSteps = _app.History.UndoCount - u1;
+        bool blankOk = blank is not null && !ReferenceEquals(blank, dup) && Painted(blank, 450, 280) && !Painted(blank, 450, 120) && !Painted(blank, 450, 200);
+        string blankKeys = Keys();
+
+        _app.SetAutoKey(AutoKeyMode.Off);
+        _app.SetCurrentFrame(7);
+        await Stroke(t => Screen(200 + t * 500, 360), _ => 1f, steps: 30);
+        bool offOk = Keys() == blankKeys && Painted(blank, 450, 360);
+
+        _app.SetAutoKey(AutoKeyMode.Duplicate); // leave it on so the screenshot shows the control set
+        _app.SetCurrentFrame(3); // the duplicate: its copied line (y 120) must keep its blue under the red onion of drawing 1
+        GD.Print($"autokey: duplicate keys {dupKeys} · copy keeps held pixels {dupOk} · +{dupSteps} undo step · " +
+                 $"blank keys {blankKeys} · blank cel only stroke {blankOk} · +{blankSteps} undo step · off keys unchanged {offOk}");
     }
 
     /// <summary>
