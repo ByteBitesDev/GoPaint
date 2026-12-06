@@ -79,7 +79,7 @@ public partial class DockShell : VBoxContainer
         Canvas = new CanvasView { Name = "CanvasView", SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ExpandFill };
         _center.AddChild(Canvas);
         _center.AddChild(MakeArea(Bottom, new Vector2(0, 170)));
-        _inner.AddChild(MakeArea(Right, new Vector2(260, 0)));
+        _inner.AddChild(MakeArea(Right, new Vector2(290, 0)));
         foreach (var split in new SplitContainer[] { _outer, _inner, _center }.Concat(_areaSplits.Values)) split.Dragged += _ => QueueSave();
 
         Status = new Label { ClipText = true, TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis };

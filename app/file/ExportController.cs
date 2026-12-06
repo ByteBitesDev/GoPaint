@@ -14,15 +14,17 @@ namespace Gopaint.App.Files;
 /// <summary>
 /// File → Export animation / Export image. The export dialog picks the options, a native save dialog the path;
 /// then the document is captured (<see cref="DocumentSnapshot"/>, main thread, O(tiles)) and rendered from that
-/// frozen copy on a worker thread, so painting goes on meanwhile. PNG and GIF are written by Core's
-/// <see cref="Exporter"/>; MP4 pipes the rendered frames into ffmpeg (<see cref="FfmpegRunner"/>). A progress window
+/// frozen copy on a worker thread, so painting goes on meanwhile. PNG, GIF and APNG are written by Core's
+/// <see cref="Exporter"/>; the video formats pipe the rendered frames into ffmpeg (<see cref="FfmpegRunner"/>; MP4,
+/// WebM and ProRes get the mixed soundtrack). A progress window
 /// offers Cancel; whatever a failed or cancelled export wrote is deleted. One export at a time.
 /// </summary>
 public partial class ExportController : Node
 {
     private AppState _app = null!;
     private ExportDialog _dialog = null!;
-    private FileDialog _saveDialog = null!, _locateDialog = null!;
+    private FileDialog _saveDialog = null!;
+    private FfmpegSetupDialog _ffmpegSetup = null!;
     private AcceptDialog _progressWindow = null!, _error = null!;
     private ProgressBar _progressBar = null!;
     private Label _progressLabel = null!;
@@ -46,7 +48,7 @@ public partial class ExportController : Node
         _app = AppState.Instance;
         _dialog = new ExportDialog { FfmpegPath = () => FfmpegRunner.Find(_app.Settings.FfmpegPath) };
         _dialog.Accepted += OnOptionsChosen;
-        _dialog.LocateFfmpeg += () => _locateDialog.PopupCentered();
+        _dialog.SetUpFfmpeg += () => _ffmpegSetup.Open("MP4, WebM, ProRes and WebP are encoded by ffmpeg, a free program that isn't part of Gopaint.");
         AddChild(_dialog);
 
         _saveDialog = new FileDialog
@@ -57,19 +59,9 @@ public partial class ExportController : Node
         _saveDialog.FileSelected += p => { if (_pending is { } o) _ = RunAsync(o, p); };
         AddChild(_saveDialog);
 
-        _locateDialog = new FileDialog
-        {
-            FileMode = FileDialog.FileModeEnum.OpenFile, Access = FileDialog.AccessEnum.Filesystem, UseNativeDialog = true,
-            Title = "Locate ffmpeg", Filters = new[] { OperatingSystem.IsWindows() ? "ffmpeg.exe ; ffmpeg" : "ffmpeg ; ffmpeg" },
-            Size = new Vector2I(820, 560),
-        };
-        _locateDialog.FileSelected += p =>
-        {
-            _app.Settings.FfmpegPath = p;
-            _app.Settings.Save();
-            _dialog.UpdateControls();
-        };
-        AddChild(_locateDialog);
+        _ffmpegSetup = new FfmpegSetupDialog();
+        _ffmpegSetup.Found += _ => _dialog.UpdateControls();
+        AddChild(_ffmpegSetup);
 
         _progressWindow = new AcceptDialog { Title = "Exporting", OkButtonText = "Cancel", Exclusive = false, Unresizable = true };
         var box = new VBoxContainer { CustomMinimumSize = new Vector2(360, 0) };
@@ -86,6 +78,9 @@ public partial class ExportController : Node
         AddChild(_error);
     }
 
+    /// <summary>Shows the "Set up ffmpeg" dialog (dev automation).</summary>
+    internal void ShowFfmpegSetup() => _ffmpegSetup.Open("MP4, WebM, ProRes and WebP are encoded by ffmpeg, a free program that isn't part of Gopaint.");
+
     /// <summary>File → Export animation….</summary>
     public void ExportAnimation() => ShowDialog(image: false);
 
@@ -95,6 +90,7 @@ public partial class ExportController : Node
     private void ShowDialog(bool image)
     {
         if (IsBusy || _app.Document is not { } doc) return;
+        _app.FinishPending();
         _dialog.Open(image, doc.Width, doc.Height, doc.FrameCount, _app.CurrentFrame, Prefs);
     }
 
@@ -104,19 +100,32 @@ public partial class ExportController : Node
         _app.Settings.Save();
         _pending = options;
         string ext = Extension(options.Format);
-        _saveDialog.Filters = new[] { $"*{ext} ; {options.Format switch { ExportFormat.Gif => "GIF animation", ExportFormat.Mp4 => "MP4 video", _ => "PNG image" }}" };
-        _saveDialog.Title = options.Format == ExportFormat.PngSequence ? "Export PNG sequence (frames get _0001, _0002, …)" : "Export";
+        _saveDialog.Filters = new[] { $"*{ext} ; {Description(options.Format)}" };
+        _saveDialog.Title = options.Format switch
+        {
+            ExportFormat.PngSequence => "Export PNG sequence (frames get _0001, _0002, …)",
+            ExportFormat.SpriteSheet when options.SheetOrDefault.WriteJson => "Export sprite sheet (a .json with the same name goes next to it)",
+            ExportFormat.SpriteSheet => "Export sprite sheet",
+            _ => "Export",
+        };
         string name = DocumentName() + (options.Format == ExportFormat.Png ? $"_{_app.CurrentFrame + 1:D4}" : "") + ext;
         if (Prefs.Folder is { } folder && Directory.Exists(folder)) _saveDialog.CurrentDir = folder;
         _saveDialog.CurrentFile = name;
         _saveDialog.PopupCentered();
     }
 
-    public static string Extension(ExportFormat format) => format switch
+    public static string Extension(ExportFormat format) => format.Extension();
+
+    private static string Description(ExportFormat format) => format switch
     {
-        ExportFormat.Gif => ".gif",
-        ExportFormat.Mp4 => ".mp4",
-        _ => ".png",
+        ExportFormat.Gif => "GIF animation",
+        ExportFormat.Apng => "Animated PNG",
+        ExportFormat.Mp4 => "MP4 video",
+        ExportFormat.WebM => "WebM video",
+        ExportFormat.ProRes => "QuickTime movie (ProRes)",
+        ExportFormat.WebP => "Animated WebP",
+        ExportFormat.SpriteSheet => "Sprite sheet PNG",
+        _ => "PNG image",
     };
 
     private void Cancel() => _cancel?.Cancel();
@@ -128,12 +137,13 @@ public partial class ExportController : Node
     public async Task<List<string>?> RunAsync(ExportOptions options, string path, bool showErrors = true)
     {
         if (IsBusy || _app.Document is not { } doc) return null;
+        _app.FinishPending();
         string ext = Extension(options.Format);
         if (!path.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) path += ext;
         string? ffmpeg = null;
-        if (options.Format == ExportFormat.Mp4 && (ffmpeg = FfmpegRunner.Find(_app.Settings.FfmpegPath)) is null)
+        if (options.Format.UsesFfmpeg() && (ffmpeg = FfmpegRunner.Find(_app.Settings.FfmpegPath)) is null)
         {
-            if (showErrors) ShowError("ffmpeg wasn't found. Install it (e.g. winget install Gyan.FFmpeg) or use Locate ffmpeg… in the export dialog.");
+            if (showErrors) _ffmpegSetup.Open($"Exporting {Description(options.Format)} needs ffmpeg, which wasn't found.");
             return null;
         }
 
@@ -157,13 +167,13 @@ public partial class ExportController : Node
             var files = await Task.Run(() =>
             {
                 var copy = snapshot.ToDocument();
-                if (options.Format != ExportFormat.Mp4) return Exporter.Export(copy, options, path, progress, token);
+                if (!options.Format.UsesFfmpeg()) return Exporter.Export(copy, options, path, progress, token);
                 var clamped = options.ClampedTo(copy.FrameCount);
-                string? wav = MixSoundtrack(ffmpeg!, copy, clamped, token);
+                string? wav = options.Format.HasAudio() ? MixSoundtrack(ffmpeg!, copy, clamped, token) : null;
                 try
                 {
                     var frames = Exporter.RenderFrames(copy, clamped, out int w, out int h, token);
-                    FfmpegRunner.Encode(ffmpeg!, frames, w, h, fps, clamped.FrameCount, path, progress, token, wav);
+                    FfmpegRunner.Encode(ffmpeg!, clamped, frames, w, h, fps, clamped.FrameCount, path, progress, token, wav);
                 }
                 finally
                 {

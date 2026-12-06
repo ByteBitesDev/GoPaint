@@ -33,6 +33,9 @@ public sealed class Tile
 
     public ReadOnlyMemory<uint> Memory => _data;
 
+    /// <summary>The backing array, for hot read loops. Never write through it.</summary>
+    internal uint[] RawPixels => _data;
+
     /// <summary>Mutable pixel access. Only valid on unfrozen tiles.</summary>
     internal Span<uint> WritablePixels
     {

@@ -94,6 +94,18 @@ public partial class TimelineGrid : Control
 
     public Vector2 ViewSize => new(Math.Max(0, Size.X - NameWidth), Math.Max(0, Size.Y - RulerHeight));
 
+    /// <summary>
+    /// The frame column under <paramref name="viewportPos"/> (a position in the window's viewport, like
+    /// <see cref="Viewport.GetMousePosition"/>), or null outside the grid or over the layer names (e.g. where files were dropped).
+    /// </summary>
+    public int? FrameAtViewport(Vector2 viewportPos)
+    {
+        if (!IsVisibleInTree()) return null;
+        var local = GetGlobalTransformWithCanvas().AffineInverse() * viewportPos;
+        if (!new Rect2(Vector2.Zero, Size).HasPoint(local) || local.X < NameWidth) return null;
+        return Math.Max(0, (int)((local.X - NameWidth + _scrollX) / CellWidth));
+    }
+
     public override void _Ready()
     {
         _app = AppState.Instance;

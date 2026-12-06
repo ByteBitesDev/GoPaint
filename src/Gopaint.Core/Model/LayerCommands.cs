@@ -116,7 +116,7 @@ public sealed class AddLayerCommand : ICommand
             }
             case GroupLayer group:
             {
-                var copy = new GroupLayer(doc.NewLayerId(), name);
+                var copy = new GroupLayer(doc.NewLayerId(), name) { Collapsed = group.Collapsed };
                 copy.Apply(group.Properties with { Name = name });
                 foreach (var child in group.Children)
                 {

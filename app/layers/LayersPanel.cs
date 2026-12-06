@@ -16,14 +16,16 @@ namespace Gopaint.App.Layers;
 /// rows, or onto a group row to put it on top inside that group. Every change goes through <see cref="AppState"/>
 /// as one command.
 /// <para>
-/// Thumbnails show each layer's drawing at the current frame. They are re-rendered lazily (a short timer after
-/// edits, frame changes, or the end of playback) so painting and playback never wait for them.
+/// Thumbnails show each layer's drawing at the current frame (a group: its members composited); they get one step
+/// smaller per nesting level so names inside groups keep their room. A new row (a new layer, an opened file) gets
+/// its thumbnail at once; after that they are re-rendered lazily (a short timer after edits, frame changes, or the
+/// end of playback) so painting and playback never wait for them.
 /// </para>
 /// </summary>
 public partial class LayersPanel : PanelContainer
 {
     private const int ColVisible = 0, ColName = 1, ColAlpha = 2, ColClip = 3;
-    private const int ThumbMaxW = 52, ThumbMaxH = 30;
+    private const int ThumbMaxW = 52, ThumbMaxH = 30, ThumbMinW = 28, ThumbStepW = 10;
     private const string DragKind = "gp_layers";
     private static readonly Color DimText = new(0.65f, 0.65f, 0.7f);
 
@@ -48,7 +50,7 @@ public partial class LayersPanel : PanelContainer
     public override void _Ready()
     {
         _app = AppState.Instance;
-        CustomMinimumSize = new Vector2(250, 0);
+        CustomMinimumSize = new Vector2(280, 0);
         var margin = new MarginContainer();
         foreach (var side in new[] { "left", "right", "top", "bottom" }) margin.AddThemeConstantOverride("margin_" + side, 6);
         AddChild(margin);
@@ -91,6 +93,7 @@ public partial class LayersPanel : PanelContainer
             SizeFlagsVertical = SizeFlags.ExpandFill, AllowReselect = true, ScrollHorizontalEnabled = false,
             ColumnTitlesVisible = true,
         };
+        _tree.AddThemeConstantOverride("item_margin", 12); // indent per nesting level (default 16)
         _tree.SetColumnTitle(ColVisible, "Vis");
         _tree.SetColumnTitle(ColName, "Layer");
         _tree.SetColumnTitle(ColAlpha, "α");
@@ -98,7 +101,7 @@ public partial class LayersPanel : PanelContainer
         foreach (int c in new[] { ColVisible, ColAlpha, ColClip })
         {
             _tree.SetColumnExpand(c, false);
-            _tree.SetColumnCustomMinimumWidth(c, 34);
+            _tree.SetColumnCustomMinimumWidth(c, 30);
         }
         _tree.SetColumnExpand(ColName, true);
         _tree.CreateItem(); // hidden root
@@ -161,12 +164,14 @@ public partial class LayersPanel : PanelContainer
         {
             _doc.TilesChanged -= OnTilesChanged;
             _doc.TimelineChanged -= OnTimelineChanged;
+            _doc.CanvasResized -= OnCanvasResized;
         }
         _doc = doc;
         if (_doc is not null)
         {
             _doc.TilesChanged += OnTilesChanged;
             _doc.TimelineChanged += OnTimelineChanged;
+            _doc.CanvasResized += OnCanvasResized;
         }
     }
 
@@ -178,14 +183,17 @@ public partial class LayersPanel : PanelContainer
         else MarkAllThumbsDirty();
     }
 
+    private void OnCanvasResized(CanvasResizedEventArgs e) => MarkAllThumbsDirty();
+
     private void MarkAllThumbsDirty()
     {
         if (_app.Document is { } doc) foreach (var l in doc.AllLayers) MarkThumbDirty(l);
     }
 
+    /// <summary>The layer's thumbnail and those of the groups it is in (they show its pixels too).</summary>
     private void MarkThumbDirty(Layer layer)
     {
-        _dirtyThumbs.Add(layer);
+        for (Layer? l = layer; l is not null; l = l.Parent) _dirtyThumbs.Add(l);
         if (_thumbTimerPending || !IsInsideTree()) return;
         _thumbTimerPending = true;
         GetTree().CreateTimer(0.15).Timeout += RenderDirtyThumbs;
@@ -202,24 +210,39 @@ public partial class LayersPanel : PanelContainer
             GetTree().CreateTimer(0.3).Timeout += RenderDirtyThumbs;
             return;
         }
-        long t = Dev.DevStats.Start();
-        foreach (var layer in _dirtyThumbs)
-            if (layer is RasterLayer or VideoLayer && doc.Contains(layer) && _items.TryGetValue(layer, out var item))
-                item.SetIcon(ColName, RenderThumb(doc, layer));
+        RenderThumbs(doc, _dirtyThumbs.ToList());
         _dirtyThumbs.Clear();
+    }
+
+    /// <summary>
+    /// Renders the thumbnails of <paramref name="layers"/> that have a row (pixels in parallel, textures on the main
+    /// thread) and sets them on their rows.
+    /// </summary>
+    private void RenderThumbs(Document doc, List<Layer> layers)
+    {
+        layers.RemoveAll(l => !doc.Contains(l) || !_items.ContainsKey(l));
+        if (layers.Count == 0) return;
+        long t = Dev.DevStats.Start();
+        var (w, h) = Thumbnail.FitSize(doc.Width, doc.Height, ThumbMaxW, ThumbMaxH);
+        int frame = _app.CurrentFrame;
+        var pixels = new uint[layers.Count][];
+        System.Threading.Tasks.Parallel.For(0, layers.Count, i =>
+        {
+            var grid = layers[i] switch
+            {
+                RasterLayer r => r.Track.CelAt(frame)?.Grid,
+                VideoLayer v when v.ClipFrameAt(frame) is { } index => v.Clip.GridAt(index),
+                GroupLayer g => FrameCompositor.GroupContent(doc, g, frame),
+                _ => null,
+            };
+            pixels[i] = Thumbnail.Render(grid, doc.Width, doc.Height, w, h);
+        });
+        for (int i = 0; i < layers.Count; i++) _items[layers[i]].SetIcon(ColName, ThumbTexture(layers[i], pixels[i], w, h));
         Dev.DevStats.Stop("layers.thumbs", t);
     }
 
-    private ImageTexture RenderThumb(Document doc, Layer layer)
+    private ImageTexture ThumbTexture(Layer layer, uint[] premul, int w, int h)
     {
-        var (w, h) = Thumbnail.FitSize(doc.Width, doc.Height, ThumbMaxW, ThumbMaxH);
-        var grid = layer switch
-        {
-            RasterLayer r => r.Track.CelAt(_app.CurrentFrame)?.Grid,
-            VideoLayer v when v.ClipFrameAt(_app.CurrentFrame) is { } i => v.Clip.GridAt(i),
-            _ => null,
-        };
-        var premul = Thumbnail.Render(grid, doc.Width, doc.Height, w, h);
         var bytes = new byte[w * h * 4];
         for (int i = 0; i < premul.Length; i++)
         {
@@ -267,6 +290,11 @@ public partial class LayersPanel : PanelContainer
                 _merge.Disabled = !_app.CanMergeSelected;
                 _merge.TooltipText = "Merge the selected layers into the lowest  (Ctrl+Alt+E)";
             }
+            else if (active is GroupLayer)
+            {
+                _merge.Disabled = false;
+                _merge.TooltipText = "Flatten group: replace it with one layer of what it draws";
+            }
             else
             {
                 var blocker = _app.MergeDownBlocker;
@@ -305,7 +333,17 @@ public partial class LayersPanel : PanelContainer
         _items.Clear();
         foreach (var gone in _thumbs.Keys.Where(l => !doc.Contains(l)).ToList()) _thumbs.Remove(gone);
         AddItems(root, doc.Layers);
+        // Rows without a thumbnail yet (new layers, a file just opened) get one now; the others keep theirs until the timer.
+        var missing = _items.Keys.Where(l => !_thumbs.ContainsKey(l)).ToList();
+        if (missing.Count > 0 && !_app.IsStroking)
+        {
+            RenderThumbs(doc, missing);
+            _dirtyThumbs.ExceptWith(missing);
+        }
     }
+
+    /// <summary>Thumbnail width for a row nested <paramref name="depth"/> groups deep.</summary>
+    private static int ThumbWidth(int depth) => Math.Max(ThumbMinW, ThumbMaxW - ThumbStepW * depth);
 
     private void AddItems(TreeItem parent, IReadOnlyList<Layer> layers)
     {
@@ -322,6 +360,9 @@ public partial class LayersPanel : PanelContainer
             item.SetTooltipText(ColVisible, "Visible");
             item.SetTooltipText(ColClip, "Clip to the layer below  (Ctrl+Alt+G)");
             _items[layer] = item;
+            item.SetIconMaxWidth(ColName, ThumbWidth(layer.Depth));
+            if (_thumbs.TryGetValue(layer, out var tex)) item.SetIcon(ColName, tex);
+            _dirtyThumbs.Add(layer);
             if (layer is GroupLayer group)
             {
                 item.SetCellMode(ColAlpha, TreeItem.TreeCellMode.String); // groups have no alpha lock
@@ -337,9 +378,6 @@ public partial class LayersPanel : PanelContainer
                 item.SetEditable(ColAlpha, false);
             }
             else item.SetTooltipText(ColAlpha, "Alpha lock: paint only where pixels exist  ( / )");
-            item.SetIconMaxWidth(ColName, ThumbMaxW);
-            if (_thumbs.TryGetValue(layer, out var tex)) item.SetIcon(ColName, tex);
-            _dirtyThumbs.Add(layer);
         }
     }
 
@@ -354,14 +392,13 @@ public partial class LayersPanel : PanelContainer
         item.SetChecked(ColClip, layer.ClipToBelow);
         var text = new StringBuilder();
         if (layer.ClipToBelow) text.Append("↳ ");
-        if (layer is GroupLayer) text.Append("▣ ");
         if (layer is VideoLayer) text.Append("▶ ");
         text.Append(layer.Name);
         var detail = new List<string>();
         var defaultMode = layer is GroupLayer ? BlendMode.PassThrough : BlendMode.Normal;
         if (layer.BlendMode != defaultMode) detail.Add(layer.BlendMode.ToString());
         if (layer.Opacity < 1f) detail.Add($"{layer.Opacity * 100f:0}%");
-        if (detail.Count > 0) text.Append("  ·  ").Append(string.Join(" ", detail));
+        if (detail.Count > 0) text.Append(" · ").Append(string.Join(" ", detail));
         item.SetText(ColName, text.ToString());
         item.SetCustomColor(ColName, layer.IsVisibleInTree ? new Color(0.9f, 0.9f, 0.92f) : DimText);
         item.SetTooltipText(ColName, ReferenceEquals(layer, _app.ActiveLayer) ? $"{layer.Name} (active)" : layer.Name);
@@ -436,6 +473,7 @@ public partial class LayersPanel : PanelContainer
             _app.MergeSelected();
             if (_app.LastMergeBlocker != MergeDownBlocker.None) ShowMessage("Can't merge: " + Describe(_app.LastMergeBlocker));
         }
+        else if (_app.ActiveLayer is GroupLayer) _app.FlattenActiveGroup();
         else _app.MergeDown();
     }
 
@@ -451,7 +489,7 @@ public partial class LayersPanel : PanelContainer
         MergeDownBlocker.BottomLayer => "nothing below to merge into",
         MergeDownBlocker.Hidden => "a layer involved is hidden",
         MergeDownBlocker.LowerClipped => "a clipped layer would be merged under an unclipped one",
-        MergeDownBlocker.NotRaster => "only raster layers can be merged (not groups)",
+        MergeDownBlocker.NotRaster => "only raster layers can be merged (flatten a group first)",
         MergeDownBlocker.DifferentGroups => "the layers are in different groups",
         _ => b.ToString(),
     };

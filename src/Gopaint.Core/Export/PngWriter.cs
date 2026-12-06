@@ -30,32 +30,7 @@ public static class PngWriter
         header[9] = (byte)(opaque ? 2 : 6); // colour type: RGB / RGBA
         WriteChunk(stream, "IHDR", header);
 
-        using (var idat = new MemoryStream())
-        {
-            using (var z = new ZLibStream(idat, level, leaveOpen: true))
-            {
-                int stride = width * bpp;
-                var prev = new byte[stride];
-                var cur = new byte[stride];
-                var filtered = new byte[5][];
-                for (int f = 0; f < 5; f++) filtered[f] = new byte[stride + 1];
-                for (int y = 0; y < height; y++)
-                {
-                    var row = straight.Slice(y * width, width);
-                    for (int x = 0, o = 0; x < width; x++, o += bpp)
-                    {
-                        uint p = row[x];
-                        cur[o] = Rgba.R(p);
-                        cur[o + 1] = Rgba.G(p);
-                        cur[o + 2] = Rgba.B(p);
-                        if (bpp == 4) cur[o + 3] = Rgba.A(p);
-                    }
-                    z.Write(BestFilter(cur, prev, bpp, filtered));
-                    (prev, cur) = (cur, prev);
-                }
-            }
-            WriteChunk(stream, "IDAT", idat.GetBuffer().AsSpan(0, (int)idat.Length));
-        }
+        WriteChunk(stream, "IDAT", Compress(straight, width, new PixelRect(0, 0, width, height), bpp, level));
         WriteChunk(stream, "IEND", ReadOnlySpan<byte>.Empty);
     }
 
@@ -74,6 +49,38 @@ public static class PngWriter
             try { File.Delete(tmp); } catch { /* best effort */ }
             throw;
         }
+    }
+
+    /// <summary>
+    /// The zlib-compressed, filtered PNG image data of <paramref name="rect"/> of a <paramref name="width"/>-wide
+    /// straight RGBA image, as RGB (<paramref name="bpp"/> 3) or RGBA (4). Also used for APNG frames.
+    /// </summary>
+    internal static byte[] Compress(ReadOnlySpan<uint> straight, int width, PixelRect rect, int bpp, CompressionLevel level)
+    {
+        using var idat = new MemoryStream();
+        using (var z = new ZLibStream(idat, level, leaveOpen: true))
+        {
+            int stride = rect.Width * bpp;
+            var prev = new byte[stride];
+            var cur = new byte[stride];
+            var filtered = new byte[5][];
+            for (int f = 0; f < 5; f++) filtered[f] = new byte[stride + 1];
+            for (int y = rect.Y; y < rect.Bottom; y++)
+            {
+                var row = straight.Slice(y * width + rect.X, rect.Width);
+                for (int x = 0, o = 0; x < row.Length; x++, o += bpp)
+                {
+                    uint p = row[x];
+                    cur[o] = Rgba.R(p);
+                    cur[o + 1] = Rgba.G(p);
+                    cur[o + 2] = Rgba.B(p);
+                    if (bpp == 4) cur[o + 3] = Rgba.A(p);
+                }
+                z.Write(BestFilter(cur, prev, bpp, filtered));
+                (prev, cur) = (cur, prev);
+            }
+        }
+        return idat.ToArray();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -114,7 +121,7 @@ public static class PngWriter
         return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
     }
 
-    private static void WriteChunk(Stream s, string type, ReadOnlySpan<byte> data)
+    internal static void WriteChunk(Stream s, string type, ReadOnlySpan<byte> data)
     {
         Span<byte> buf = stackalloc byte[8];
         BinaryPrimitives.WriteInt32BigEndian(buf, data.Length);

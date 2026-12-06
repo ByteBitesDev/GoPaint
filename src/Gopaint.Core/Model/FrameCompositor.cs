@@ -12,13 +12,15 @@ public static class FrameCompositor
     /// Pixels outside the canvas are left transparent.
     /// When <paramref name="preview"/> is given, its stroke is merged into its cel exactly as committing would.
     /// <paramref name="skipVideo"/> leaves video layers out (the fill reference: borders come from drawings only).
+    /// <paramref name="overrides"/> shows other grids in place of some cels' own (a transform being previewed) —
+    /// exactly what committing them would show.
     /// </summary>
     public static void CompositeTile(Document doc, int frame, TileCoord coord, Span<uint> dst, StrokePreview? preview = null,
-        bool skipVideo = false)
+        bool skipVideo = false, CelOverrides? overrides = null)
     {
         if (dst.Length < Tile.PixelCount) throw new ArgumentException("Destination too small.", nameof(dst));
         var scratch = t_scratch ??= new Scratch();
-        var stack = FrameStack.Resolve(doc, frame, skipVideo);
+        var stack = FrameStack.Resolve(doc, frame, skipVideo, overrides);
         SparseTileGrid? liveGrid = null;
         uint[]? livePixels = null;
         if (preview is not null)
@@ -55,6 +57,33 @@ public static class FrameCompositor
         }
         Add(layer);
         return tiles;
+    }
+
+    /// <summary>
+    /// The members of <paramref name="group"/> at <paramref name="frame"/> composited on their own over transparent
+    /// (its <i>content</i>; the group's own visibility, opacity and blend mode are not applied), as a grid of frozen
+    /// tiles cropped to the canvas. Empty tiles are left out.
+    /// </summary>
+    public static SparseTileGrid GroupContent(Document doc, GroupLayer group, int frame)
+    {
+        var entry = FrameStack.ResolveGroup(group, frame);
+        var coords = TilesOf(group, frame).Where(c => !c.PixelBounds.Intersect(doc.Bounds).IsEmpty).ToArray();
+        var tiles = new Tile?[coords.Length];
+        Parallel.For(0, coords.Length, i =>
+        {
+            var content = StackCompositor.Content(entry, coords[i], Compositor.FullTile, null, null);
+            try
+            {
+                var tile = new Tile();
+                content.AsSpan(0, Tile.PixelCount).CopyTo(tile.WritablePixels);
+                ClearOutsideCanvas(doc, coords[i], tile.WritablePixels);
+                if (!tile.IsFullyTransparent()) tiles[i] = tile;
+            }
+            finally { StackCompositor.Return(content); }
+        });
+        var grid = new SparseTileGrid();
+        for (int i = 0; i < coords.Length; i++) if (tiles[i] is { } t) grid.SetTile(coords[i], t);
+        return grid;
     }
 
     /// <summary>

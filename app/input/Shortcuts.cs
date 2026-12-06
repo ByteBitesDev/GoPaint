@@ -25,6 +25,15 @@ public static class Shortcuts
     public static readonly StringName ToolEraser = "gp_tool_eraser";
     public static readonly StringName ToolFill = "gp_tool_fill";
     public static readonly StringName ToolEyedropper = "gp_tool_eyedropper";
+    public static readonly StringName ToolMove = "gp_tool_move";
+    public static readonly StringName ToolTransform = "gp_tool_transform";
+    public static readonly StringName ToolCrop = "gp_tool_crop";
+    public static readonly StringName LayerMirrorH = "gp_layer_mirror_h";
+    public static readonly StringName LayerMirrorV = "gp_layer_mirror_v";
+    public static readonly StringName LayerRotateCw = "gp_layer_rotate_cw";
+    public static readonly StringName LayerRotateCcw = "gp_layer_rotate_ccw";
+    public static readonly StringName ImageCanvasSize = "gp_image_canvas_size";
+    public static readonly StringName ImageTrim = "gp_image_trim";
     public static readonly StringName ColorSwap = "gp_color_swap";
     public static readonly StringName BrushSmaller = "gp_brush_smaller";
     public static readonly StringName BrushLarger = "gp_brush_larger";
@@ -44,6 +53,7 @@ public static class Shortcuts
     public static readonly StringName LayerMoveDown = "gp_layer_move_down";
     public static readonly StringName LayerMergeDown = "gp_merge_down";
     public static readonly StringName LayerMergeSelected = "gp_merge_selected";
+    public static readonly StringName LayerFlattenGroup = "gp_flatten_group";
     public static readonly StringName FileExport = "gp_file_export";
     public static readonly StringName FileExportImage = "gp_file_export_image";
     public static readonly StringName FileImportVideo = "gp_file_import_video";
@@ -92,6 +102,16 @@ public static class Shortcuts
         [ToolEraser] = new[] { Key(Godot.Key.E) },
         [ToolFill] = new[] { Key(Godot.Key.G) }, // Ctrl+Alt+G (clip) is a different exact match
         [ToolEyedropper] = new[] { Key(Godot.Key.I) },
+        // Krita's: T moves, Ctrl+T transforms, C crops.
+        [ToolMove] = new[] { Key(Godot.Key.T) },
+        [ToolTransform] = new[] { Key(Godot.Key.T, ctrl: true) },
+        [ToolCrop] = new[] { Key(Godot.Key.C) },
+        [LayerMirrorH] = new InputEvent[0],
+        [LayerMirrorV] = new InputEvent[0],
+        [LayerRotateCw] = new InputEvent[0],
+        [LayerRotateCcw] = new InputEvent[0],
+        [ImageCanvasSize] = new[] { Key(Godot.Key.C, ctrl: true, alt: true) },
+        [ImageTrim] = new InputEvent[0],
         [ColorSwap] = new[] { Key(Godot.Key.X) },
         [BrushSmaller] = new[] { Key(Godot.Key.Bracketleft) },
         [BrushLarger] = new[] { Key(Godot.Key.Bracketright) },
@@ -112,6 +132,7 @@ public static class Shortcuts
         [LayerMoveDown] = new[] { Key(Godot.Key.Bracketleft, ctrl: true) },
         [LayerMergeDown] = new[] { Key(Godot.Key.E, ctrl: true) }, // plain E is the eraser; exactMatch keeps them apart
         [LayerMergeSelected] = new[] { Key(Godot.Key.E, ctrl: true, alt: true) },
+        [LayerFlattenGroup] = new InputEvent[0],
         [LayerNewGroup] = new InputEvent[0],
         [LayerGroup] = new[] { Key(Godot.Key.G, ctrl: true) },
         [LayerUngroup] = new[] { Key(Godot.Key.G, ctrl: true, shift: true) },

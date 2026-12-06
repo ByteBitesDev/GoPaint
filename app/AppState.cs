@@ -9,12 +9,18 @@ using Gopaint.Core.Painting;
 
 namespace Gopaint.App;
 
+/// <summary>Layer → Mirror / Rotate.</summary>
+public enum LayerTransform { MirrorHorizontal, MirrorVertical, RotateClockwise, RotateCounterClockwise }
+
 public enum ToolKind
 {
     Brush,
     Eraser,
     Fill,
     Eyedropper,
+    Move,
+    Transform,
+    Crop,
 }
 
 /// <summary>
@@ -54,6 +60,111 @@ public partial class AppState : Node
     /// <summary>Set by the canvas while a stroke is in progress; document edits wait until pen-up.</summary>
     public bool IsStroking { get; set; }
 
+    // ---------------------------------------------------------------- pending edit (transform / crop)
+
+    /// <summary>The canvas's Transform tool (set by the canvas; the tool bar shows and edits its box).</summary>
+    public Tools.TransformTool? TransformSession { get; set; }
+    /// <summary>The canvas's Crop tool (set by the canvas).</summary>
+    public Tools.CropTool? CropSession { get; set; }
+
+    /// <summary>The transform box or crop rectangle moved (raised often while dragging; the tool bar listens).</summary>
+    public event Action? ToolSessionChanged;
+
+    public void NotifyToolSession() => ToolSessionChanged?.Invoke();
+
+    /// <summary>A transform or crop being adjusted on the canvas; see <see cref="Tools.IEditSession"/>.</summary>
+    public Tools.IEditSession? PendingEdit { get; private set; }
+
+    /// <summary>Makes <paramref name="session"/> the pending edit, applying any other one first.</summary>
+    public void BeginEdit(Tools.IEditSession session)
+    {
+        if (ReferenceEquals(PendingEdit, session)) return;
+        FinishPending(apply: true);
+        PendingEdit = session;
+        StateChanged?.Invoke();
+    }
+
+    /// <summary>Applies (or cancels) the pending edit, if any. Safe to call from anywhere, any number of times.</summary>
+    public void FinishPending(bool apply = true)
+    {
+        if (PendingEdit is not { } session) return;
+        PendingEdit = null; // first: applying executes a command, which would otherwise come back here
+        if (apply) session.Apply();
+        else session.Cancel();
+        StateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Whether the transform tools act on every drawing of the layers (true) or only the drawings shown at the
+    /// current frame. Saved in the user's settings.
+    /// </summary>
+    public bool TransformAllDrawings { get; private set; }
+
+    /// <summary>Smooth (bilinear) or hard-pixel resampling for Transform. Saved in the user's settings.</summary>
+    public TransformFilter TransformFilter { get; private set; }
+
+    public void SetTransformOptions(bool? allDrawings = null, TransformFilter? filter = null)
+    {
+        TransformAllDrawings = allDrawings ?? TransformAllDrawings;
+        TransformFilter = filter ?? TransformFilter;
+        Settings.TransformAllDrawings = TransformAllDrawings;
+        Settings.TransformFilter = TransformFilter;
+        Settings.Save();
+        StateChanged?.Invoke();
+    }
+
+    /// <summary>What Move / Transform / Mirror act on: the selected layers' drawings (see <see cref="TransformCelsCommand.Targets"/>).</summary>
+    public List<(RasterLayer Layer, RasterCel Cel)> TransformTargets() =>
+        Document is { } doc ? TransformCelsCommand.Targets(doc, SelectedLayers, CurrentFrame, TransformAllDrawings) : new();
+
+    /// <summary>Layer → Mirror / Rotate: one-shot lossless transforms of the selected layers, one undo step.</summary>
+    public void TransformSelected(LayerTransform kind)
+    {
+        if (IsStroking || Document is not { } doc) return;
+        FinishPending();
+        StopPlayback();
+        var targets = TransformTargets();
+        var bounds = TransformCelsCommand.Bounds(targets);
+        if (bounds.IsEmpty) return;
+        // Mirrors flip about the canvas centre (as Krita does); quarter turns spin about the content's centre,
+        // rounded to a pixel corner so they stay lossless.
+        double cx = Math.Round(bounds.X + bounds.Width / 2.0), cy = Math.Round(bounds.Y + bounds.Height / 2.0);
+        var (map, name) = kind switch
+        {
+            LayerTransform.MirrorHorizontal => (Projective.MirrorX(doc.Width / 2.0), "Mirror horizontally"),
+            LayerTransform.MirrorVertical => (Projective.MirrorY(doc.Height / 2.0), "Mirror vertically"),
+            LayerTransform.RotateClockwise => (Projective.Rotate(Math.PI / 2, cx, cy), "Rotate 90° clockwise"),
+            _ => (Projective.Rotate(-Math.PI / 2, cx, cy), "Rotate 90° counter-clockwise"),
+        };
+        if (TransformCelsCommand.Create(doc, targets, map, TransformFilter, name) is { } command) Execute(command);
+    }
+
+    /// <summary>Crop / canvas size / trim: the canvas becomes <paramref name="rect"/> (current canvas pixels). False if refused.</summary>
+    public bool ResizeCanvas(PixelRect rect, string name)
+    {
+        if (IsStroking || Document is not { } doc) return false;
+        FinishPending();
+        StopPlayback();
+        ResizeCanvasCommand? command;
+        try { command = ResizeCanvasCommand.Create(doc, rect, name); }
+        catch (ArgumentException e)
+        {
+            GD.PushWarning(e.Message);
+            return false;
+        }
+        if (command is not null) Execute(command);
+        return true;
+    }
+
+    /// <summary>Image → Trim to content: crops to the bounds of every drawing (all layers, all frames).</summary>
+    public bool TrimToContent()
+    {
+        if (Document is not { } doc) return false;
+        FinishPending();
+        var bounds = ResizeCanvasCommand.ContentBounds(doc);
+        return !bounds.IsEmpty && ResizeCanvas(bounds, "Trim to content");
+    }
+
     /// <summary>A different document was opened.</summary>
     public event Action? DocumentChanged;
     /// <summary>Tool, brush, active layer, onion skin, playback, or anything in the history changed.</summary>
@@ -78,6 +189,8 @@ public partial class AppState : Node
         Settings = AppSettings.Load();
         Settings.ApplyBindings();
         AutoKey = Settings.AutoKey;
+        TransformAllDrawings = Settings.TransformAllDrawings;
+        TransformFilter = Settings.TransformFilter;
         // Deliver every tablet sample instead of one merged event per frame (blueprint: crisp strokes).
         Input.UseAccumulatedInput = false;
         // Video layers keep their frames as JPEG; Core decodes them through Godot's loader.
@@ -88,6 +201,7 @@ public partial class AppState : Node
 
     public void OpenDocument(Document document)
     {
+        FinishPending(apply: false);
         if (Document is not null) Document.LayersChanged -= OnLayersChanged;
         Document = document;
         document.LayersChanged += OnLayersChanged;
@@ -98,7 +212,6 @@ public partial class AppState : Node
         var all = document.AllLayers.ToList();
         ActiveLayer = all.LastOrDefault(l => l is RasterLayer) ?? all.LastOrDefault();
         _activeStackIndex = ActiveLayer is null ? -1 : document.StackIndexOf(ActiveLayer);
-        _collapsed.Clear();
         _selection.Clear();
         if (ActiveLayer is not null) _selection.Add(ActiveLayer);
         DocumentChanged?.Invoke();
@@ -107,6 +220,7 @@ public partial class AppState : Node
 
     public void SetTool(ToolKind tool)
     {
+        if (tool != Tool) FinishPending();
         Tool = tool;
         StateChanged?.Invoke();
     }
@@ -194,7 +308,12 @@ public partial class AppState : Node
         StateChanged?.Invoke();
     }
 
-    public void Execute(ICommand command, bool mergeWithPrevious = false) => History.Execute(command, mergeWithPrevious);
+    /// <summary>Runs <paramref name="command"/> through the history; a pending transform / crop is applied first.</summary>
+    public void Execute(ICommand command, bool mergeWithPrevious = false)
+    {
+        FinishPending();
+        History.Execute(command, mergeWithPrevious);
+    }
 
     private void OnHistoryChanged()
     {
@@ -211,6 +330,7 @@ public partial class AppState : Node
         if (Document is not { } doc || IsStroking) return;
         frame = Math.Clamp(frame, 0, doc.FrameCount - 1);
         if (frame == CurrentFrame) return;
+        FinishPending();
         CurrentFrame = frame;
         FrameChanged?.Invoke();
     }
@@ -242,6 +362,7 @@ public partial class AppState : Node
     public void StartPlayback()
     {
         if (IsPlaying || IsStroking || Document is not { FrameCount: > 1 }) return;
+        FinishPending();
         IsPlaying = true;
         _playClock = 0;
         _lowProcessorBeforePlay = OS.LowProcessorUsageMode;
@@ -331,15 +452,22 @@ public partial class AppState : Node
         if (fps == doc.Fps && frameCount == doc.FrameCount) return;
         Execute(new SetTimingCommand(doc, fps, frameCount), mergeWithPrevious);
     }
-    public bool Undo() => !IsStroking && History.Undo();
-    public bool Redo() => !IsStroking && History.Redo();
+    /// <summary>A pending transform / crop with changes is cancelled instead (that is the undo); without changes it just goes.</summary>
+    public bool Undo() => !IsStroking && !CancelPendingForUndo() && History.Undo();
+    public bool Redo() => !IsStroking && !CancelPendingForUndo() && History.Redo();
+
+    private bool CancelPendingForUndo()
+    {
+        bool had = PendingEdit is { HasChanges: true };
+        FinishPending(apply: false);
+        return had;
+    }
 
     // ---------------------------------------------------------------- layers
 
     private int _activeStackIndex = -1; // where the active layer was (Document.AllLayers), to pick a neighbour if it disappears
 
     private readonly List<Layer> _selection = new();
-    private readonly HashSet<LayerId> _collapsed = new();
 
     /// <summary>
     /// Selected layers in stack order (bottom first, a group after its members); always contains
@@ -347,18 +475,20 @@ public partial class AppState : Node
     /// </summary>
     public IReadOnlyList<Layer> SelectedLayers => _selection;
 
-    /// <summary>Folded in the layer panel and timeline (view state: not saved, not undoable).</summary>
-    public bool IsCollapsed(GroupLayer group) => _collapsed.Contains(group.Id);
+    /// <summary>Folded in the layer panel and timeline (view state: saved in the file, not undoable, not an edit).</summary>
+    public bool IsCollapsed(GroupLayer group) => group.Collapsed;
 
     public void SetCollapsed(GroupLayer group, bool collapsed)
     {
-        if (collapsed ? _collapsed.Add(group.Id) : _collapsed.Remove(group.Id)) StateChanged?.Invoke();
+        if (group.Collapsed == collapsed) return;
+        group.Collapsed = collapsed;
+        StateChanged?.Invoke();
     }
 
     /// <summary>Unfolds every group <paramref name="layer"/> is in, so its row shows.</summary>
     private void Reveal(Layer layer)
     {
-        for (var p = layer.Parent; p is not null; p = p.Parent) _collapsed.Remove(p.Id);
+        for (var p = layer.Parent; p is not null; p = p.Parent) p.Collapsed = false;
     }
 
     /// <summary>The rows the layer panel and timeline show, top first: members of folded groups left out.</summary>
@@ -391,6 +521,7 @@ public partial class AppState : Node
         if (IsStroking || Document is not { } doc || !doc.Contains(active)) return;
         var list = InStackOrder(doc, layers.Where(doc.Contains).Append(active));
         if (ReferenceEquals(active, ActiveLayer) && list.SequenceEqual(_selection)) return;
+        FinishPending();
         _selection.Clear();
         _selection.AddRange(list);
         ActiveLayer = active;
@@ -463,6 +594,17 @@ public partial class AppState : Node
 
     public bool CanUngroup => ActiveLayer is GroupLayer;
 
+    public bool CanFlattenGroup => !IsStroking && ActiveLayer is GroupLayer;
+
+    /// <summary>Replaces the active group with one raster layer of its content (<see cref="FlattenGroupCommand"/>); that layer becomes active.</summary>
+    public void FlattenActiveGroup()
+    {
+        if (!CanFlattenGroup || Document is not { } doc) return;
+        var command = new FlattenGroupCommand(doc, (GroupLayer)ActiveLayer!);
+        Execute(command);
+        SetActiveLayer(command.Flat);
+    }
+
     /// <summary>Moves the active group's members out into its place and removes it; the members become the selection.</summary>
     public void UngroupActive()
     {
@@ -500,15 +642,20 @@ public partial class AppState : Node
         ExecuteMacro(MultiLayerEdits.SetProperties(doc, _selection.ToList(), p => p with { Visible = show }, show ? "Show layers" : "Hide layers"));
     }
 
-    /// <summary>Adds an image as a new layer above the active one, keyed at the current frame; it becomes active.</summary>
-    public void ImportImageLayer(uint[] straightPixels, int width, int height, string name)
+    /// <summary>
+    /// Adds an image as a new layer above the active one, keyed at <paramref name="frame"/> (default: the current
+    /// frame; clamped to the animation); it becomes active. Returns whether it was added.
+    /// </summary>
+    public bool ImportImageLayer(uint[] straightPixels, int width, int height, string name, int? frame = null)
     {
-        if (IsStroking || Document is not { } doc) return;
+        if (IsStroking || Document is not { } doc) return false;
         StopPlayback();
         var (parent, index) = InsertionPoint(doc);
-        var command = AddLayerCommand.FromImage(doc, parent, index, name, straightPixels, width, height, CurrentFrame);
+        int at = Math.Clamp(frame ?? CurrentFrame, 0, doc.FrameCount - 1);
+        var command = AddLayerCommand.FromImage(doc, parent, index, name, straightPixels, width, height, at);
         Execute(command);
         SetActiveLayer(command.Layer);
+        return true;
     }
 
     // ---------------------------------------------------------------- media (video layers, sounds)
@@ -598,7 +745,7 @@ public partial class AppState : Node
     public void MoveSelectedInto(GroupLayer group)
     {
         if (IsStroking || Document is not { } doc) return;
-        _collapsed.Remove(group.Id);
+        group.Collapsed = false;
         if (!ExecuteMacro(MultiLayerEdits.MoveBlockTo(doc, _selection.ToList(), group, group.Children.Count))) StateChanged?.Invoke();
     }
 

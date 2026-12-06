@@ -40,6 +40,9 @@ public sealed class GifPaletteBuilder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Bin(uint rgb) => (int)(((rgb >> 3) & 0x1F) | ((rgb >> 6) & 0x3E0) | ((rgb >> 9) & 0x7C00));
 
+    /// <summary>Every colour added is in the palette (at most <see cref="GifWriter.MaxColors"/>): dithering would only add noise.</summary>
+    public bool IsExact => _exact is not null;
+
     /// <summary>Up to <see cref="GifWriter.MaxColors"/> opaque colours (straight RGB, alpha 255).</summary>
     public uint[] Build()
     {
@@ -110,6 +113,7 @@ public sealed class GifPaletteBuilder
 /// before the next (disposal "restore to background"), so a pixel can turn transparent again.</item>
 /// </list>
 /// Delays are in centiseconds (GIF's unit); players treat delays under 2 as slow, so they are raised to 2.
+/// <see cref="GifDither"/> spreads the error of colours the palette lacks (pass None for an exact palette).
 /// </summary>
 public sealed class GifWriter
 {
@@ -121,11 +125,14 @@ public sealed class GifWriter
     private readonly int _w, _h;
     private readonly uint[] _palette;
     private readonly bool _transparent;
+    private readonly GifDither _dither;
+    private readonly int _spread; // ordered dither amplitude, from the palette's colour spacing
+    private int[]? _errCur, _errNext; // diffusion: per-channel error of this row and the next, 1 pixel of margin each side
     private readonly Dictionary<uint, byte> _lookup = new();
     private byte[]? _shown; // indices currently displayed (opaque mode)
     private readonly byte[] _indices;
 
-    public GifWriter(Stream stream, int width, int height, uint[] palette, bool transparent)
+    public GifWriter(Stream stream, int width, int height, uint[] palette, bool transparent, GifDither dither = GifDither.None)
     {
         if (width is <= 0 or > 65535 || height is <= 0 or > 65535) throw new ArgumentException("GIF size must be 1…65535.");
         if (palette.Length is 0 or > MaxColors) throw new ArgumentException("Palette must have 1…255 colours.", nameof(palette));
@@ -134,6 +141,8 @@ public sealed class GifWriter
         _h = height;
         _palette = palette;
         _transparent = transparent;
+        _dither = dither;
+        _spread = dither == GifDither.Pattern ? PatternSpread(palette) : 0;
         _indices = new byte[width * height];
 
         Write("GIF89a"u8);
@@ -159,10 +168,17 @@ public sealed class GifWriter
     /// <summary>Adds one frame (straight RGBA, width × height) shown for <paramref name="delayCs"/> centiseconds.</summary>
     public void AddFrame(ReadOnlySpan<uint> straight, int delayCs)
     {
-        for (int i = 0; i < _indices.Length; i++)
+        switch (_dither)
         {
-            uint p = straight[i];
-            _indices[i] = _transparent && Rgba.A(p) < 128 ? TransparentIndex : Nearest(p & 0xFFFFFF);
+            case GifDither.Pattern: IndexPattern(straight); break;
+            case GifDither.Diffusion: IndexDiffusion(straight); break;
+            default:
+                for (int i = 0; i < _indices.Length; i++)
+                {
+                    uint p = straight[i];
+                    _indices[i] = _transparent && Rgba.A(p) < 128 ? TransparentIndex : Nearest(p & 0xFFFFFF);
+                }
+                break;
         }
 
         int x0 = 0, y0 = 0, x1 = _w, y1 = _h; // stored rectangle (exclusive end)
@@ -211,6 +227,90 @@ public sealed class GifWriter
         WriteU16(y1 - y0);
         _s.WriteByte(0);
         Lzw(data);
+    }
+
+    // 8×8 Bayer matrix (0…63).
+    private static readonly byte[] Bayer =
+    {
+        0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+        3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+    };
+
+    /// <summary>
+    /// Ordered dither: each pixel is nudged by a fixed per-position offset (±half the palette's typical spacing)
+    /// before the nearest colour is taken, so a gradient between two palette colours becomes a mix of both and the
+    /// same input gives the same pattern in every frame.
+    /// </summary>
+    private void IndexPattern(ReadOnlySpan<uint> straight)
+    {
+        for (int y = 0, i = 0; y < _h; y++)
+            for (int x = 0; x < _w; x++, i++)
+            {
+                uint p = straight[i];
+                if (_transparent && Rgba.A(p) < 128) { _indices[i] = TransparentIndex; continue; }
+                int d = (Bayer[(y & 7) * 8 + (x & 7)] * 2 - 63) * _spread / 128; // -spread/2 … +spread/2
+                _indices[i] = Nearest(Pack(Rgba.R(p) + d, Rgba.G(p) + d, Rgba.B(p) + d));
+            }
+    }
+
+    /// <summary>Floyd–Steinberg: each pixel's error goes 7/16 right, 3/16 down-left, 5/16 down, 1/16 down-right.</summary>
+    private void IndexDiffusion(ReadOnlySpan<uint> straight)
+    {
+        int n = (_w + 2) * 3;
+        _errCur ??= new int[n];
+        _errNext ??= new int[n];
+        Array.Clear(_errCur);
+        for (int y = 0, i = 0; y < _h; y++)
+        {
+            Array.Clear(_errNext);
+            for (int x = 0; x < _w; x++, i++)
+            {
+                uint p = straight[i];
+                if (_transparent && Rgba.A(p) < 128) { _indices[i] = TransparentIndex; continue; } // no error through holes
+                int e = (x + 1) * 3;
+                int r = Math.Clamp(Rgba.R(p) + (_errCur[e] >> 4), 0, 255);
+                int g = Math.Clamp(Rgba.G(p) + (_errCur[e + 1] >> 4), 0, 255);
+                int b = Math.Clamp(Rgba.B(p) + (_errCur[e + 2] >> 4), 0, 255);
+                byte idx = Nearest(Pack(r, g, b));
+                _indices[i] = idx;
+                uint q = _palette[idx];
+                Spread(e, r - Rgba.R(q), 0);
+                Spread(e, g - Rgba.G(q), 1);
+                Spread(e, b - Rgba.B(q), 2);
+            }
+            (_errCur, _errNext) = (_errNext, _errCur);
+        }
+
+        void Spread(int e, int err, int c)
+        {
+            _errCur![e + 3 + c] += err * 7;
+            _errNext![e - 3 + c] += err * 3;
+            _errNext[e + c] += err * 5;
+            _errNext[e + 3 + c] += err;
+        }
+    }
+
+    private static uint Pack(int r, int g, int b) =>
+        (uint)Math.Clamp(r, 0, 255) | (uint)Math.Clamp(g, 0, 255) << 8 | (uint)Math.Clamp(b, 0, 255) << 16;
+
+    /// <summary>Typical distance from a palette colour to its nearest neighbour, per channel (8…48).</summary>
+    private static int PatternSpread(uint[] palette)
+    {
+        if (palette.Length < 2) return 0;
+        var nearest = new List<double>(palette.Length);
+        for (int i = 0; i < palette.Length; i++)
+        {
+            int best = int.MaxValue;
+            for (int j = 0; j < palette.Length; j++)
+            {
+                if (i == j) continue;
+                int dr = Rgba.R(palette[i]) - Rgba.R(palette[j]), dg = Rgba.G(palette[i]) - Rgba.G(palette[j]), db = Rgba.B(palette[i]) - Rgba.B(palette[j]);
+                best = Math.Min(best, dr * dr + dg * dg + db * db);
+            }
+            nearest.Add(Math.Sqrt(best / 3.0));
+        }
+        nearest.Sort();
+        return Math.Clamp((int)Math.Round(nearest[nearest.Count / 2] * 1.5), 8, 48);
     }
 
     /// <summary>Writes the trailer. The stream is left open.</summary>

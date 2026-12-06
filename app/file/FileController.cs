@@ -65,7 +65,7 @@ public partial class FileController : Node
             "*.gopaint ; Gopaint project", "*.png, *.jpg, *.jpeg, *.webp ; Images");
         _openDialog.FileSelected += p => _ = OpenPathAsync(p);
         _importDialog = MakeFileDialog(FileDialog.FileModeEnum.OpenFile, "Import image as layer", "*.png, *.jpg, *.jpeg, *.webp ; Images");
-        _importDialog.FileSelected += ImportImageFrom;
+        _importDialog.FileSelected += p => ImportImageAt(p);
         _saveDialog = MakeFileDialog(FileDialog.FileModeEnum.SaveFile, "Save as", "*.gopaint ; Gopaint project");
         _saveDialog.FileSelected += p => _savePick?.TrySetResult(p);
         _saveDialog.Canceled += () => _savePick?.TrySetResult(null);
@@ -193,6 +193,7 @@ public partial class FileController : Node
 
     public void Open() => Guarded(() => _openDialog.PopupCentered());
 
+    /// <summary>Opens <paramref name="path"/> after the unsaved-changes guard (Open Recent, a dropped file).</summary>
     public void OpenRecent(string path) => Guarded(() => _ = OpenPathAsync(path));
 
     /// <summary>Opens a <c>.gopaint</c> file, or an image as a new untitled document. Returns whether it opened.</summary>
@@ -261,10 +262,14 @@ public partial class FileController : Node
 
     public void ImportImage() => _importDialog.PopupCentered();
 
-    private void ImportImageFrom(string path)
+    /// <summary>
+    /// Adds the image at <paramref name="path"/> as a new layer keyed at <paramref name="frame"/> (default: the
+    /// current frame). Returns whether it was added (a failure is shown).
+    /// </summary>
+    public bool ImportImageAt(string path, int? frame = null)
     {
-        if (TryLoadImage(path, out var px, out int w, out int h))
-            _app.ImportImageLayer(px, w, h, Path.GetFileNameWithoutExtension(path));
+        if (!TryLoadImage(path, out var px, out int w, out int h)) return false;
+        return _app.ImportImageLayer(px, w, h, Path.GetFileNameWithoutExtension(path), frame);
     }
 
     // ---------------------------------------------------------------- save
@@ -290,6 +295,7 @@ public partial class FileController : Node
     public async Task<bool> SaveToAsync(string path)
     {
         if (IsBusy || _app.Document is not { } doc) return false;
+        _app.FinishPending(); // a transform / crop on screen is what the user expects to be saved
         var snapshot = DocumentSnapshot.Capture(doc);
         long token = _app.History.StateToken;
         var extras = new Dictionary<string, byte[]> { ["thumbnail.png"] = ThumbnailPng(doc) };

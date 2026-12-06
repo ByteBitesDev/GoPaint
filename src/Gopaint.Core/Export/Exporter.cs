@@ -3,10 +3,10 @@ using Gopaint.Core.Model;
 namespace Gopaint.Core.Export;
 
 /// <summary>
-/// Writes the native export formats (PNG sequence, single PNG, GIF) from a document no one else edits meanwhile —
+/// Writes the native export formats (PNG sequence, single PNG, GIF, APNG, sprite sheet) from a document no one else edits meanwhile —
 /// normally a <see cref="IO.DocumentSnapshot.ToDocument"/> copy rendered on a worker thread. Files are written as
 /// <c>.tmp</c> and moved into place; on failure or cancellation everything this export wrote is deleted.
-/// MP4 is the App's job (it pipes <see cref="RenderFrames"/> into ffmpeg).
+/// The ffmpeg formats (<see cref="ExportFormats.UsesFfmpeg"/>) are the App's job: it pipes <see cref="RenderFrames"/> into ffmpeg.
 /// </summary>
 public static class Exporter
 {
@@ -38,6 +38,12 @@ public static class Exporter
                     break;
                 case ExportFormat.Gif:
                     ExportGif(doc, options, path, written, progress, cancel);
+                    break;
+                case ExportFormat.Apng:
+                    ExportApng(doc, options, path, written, progress, cancel);
+                    break;
+                case ExportFormat.SpriteSheet:
+                    SpriteSheet.Export(doc, options, path, written, progress, cancel);
                     break;
                 default:
                     throw new NotSupportedException($"{options.Format} is exported by the app (ffmpeg).");
@@ -157,25 +163,55 @@ public static class Exporter
         using (var file = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
         {
             renderer = new FrameRenderer(doc, options);
-            var gif = new GifWriter(file, renderer.Width, renderer.Height, palette.Build(), transparent);
-            uint[]? shown = null;
-            int shownSince = 0; // frame index (relative) the shown picture started at
+            var colours = palette.Build();
+            var gif = new GifWriter(file, renderer.Width, renderer.Height, colours, transparent,
+                palette.IsExact ? GifDither.None : options.Dither);
             int Centiseconds(int relativeFrame) => (int)Math.Round(relativeFrame * 100.0 / doc.Fps);
-            for (int i = 0; i < total; i++)
-            {
-                cancel.ThrowIfCancellationRequested();
-                var pixels = renderer.Render(options.FirstFrame + i, out bool hold);
-                if (!hold || shown is null)
-                {
-                    if (shown is not null) gif.AddFrame(shown, Centiseconds(i) - Centiseconds(shownSince));
-                    shown = pixels;
-                    shownSince = i;
-                }
-                progress?.Report(0.5 + 0.5 * (i + 1) / total);
-            }
-            gif.AddFrame(shown!, Centiseconds(total) - Centiseconds(shownSince));
+            foreach (var (pixels, start, frames) in Drawings(renderer, options, p => progress?.Report(0.5 + 0.5 * p), cancel))
+                gif.AddFrame(pixels, Centiseconds(start + frames) - Centiseconds(start));
             gif.Finish();
         }
         File.Move(tmp, path, overwrite: true);
+    }
+
+    private static void ExportApng(Document doc, ExportOptions options, string path, List<string> written,
+        IProgress<double>? progress, CancellationToken cancel)
+    {
+        string tmp = path + ".tmp";
+        written.Add(path);
+        using (var file = new FileStream(tmp, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 16))
+        {
+            var renderer = new FrameRenderer(doc, options);
+            var apng = new ApngWriter(file, renderer.Width, renderer.Height, options.KeepsTransparency, doc.Fps);
+            foreach (var (pixels, _, frames) in Drawings(renderer, options, p => progress?.Report(p), cancel))
+                apng.AddFrame(pixels, frames);
+            apng.Finish();
+        }
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    /// <summary>
+    /// The range as distinct pictures: each with the (relative) frame it starts at and how many frames it lasts, holds
+    /// merged into the picture before them. A picture is yielded once the next one (or the end) is known.
+    /// </summary>
+    private static IEnumerable<(uint[] Pixels, int Start, int Frames)> Drawings(FrameRenderer renderer, ExportOptions options,
+        Action<double> progress, CancellationToken cancel)
+    {
+        int total = options.FrameCount;
+        uint[]? shown = null;
+        int since = 0;
+        for (int i = 0; i < total; i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            var pixels = renderer.Render(options.FirstFrame + i, out bool hold);
+            if (!hold || shown is null)
+            {
+                if (shown is not null) yield return (shown, since, i - since);
+                shown = pixels;
+                since = i;
+            }
+            progress((double)(i + 1) / total);
+        }
+        yield return (shown!, since, total - since);
     }
 }

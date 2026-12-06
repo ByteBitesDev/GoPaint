@@ -13,7 +13,7 @@ namespace Gopaint.App.Shell;
 /// </summary>
 public partial class MainMenu : MenuBar
 {
-    private static readonly string[] Menus = { "File", "Edit", "Tools", "Layer", "Frame", "View" };
+    private static readonly string[] Menus = { "File", "Edit", "Tools", "Image", "Layer", "Frame", "View" };
 
     /// <summary>File → Open Recent: the list to show and what picking one does (set by <see cref="Main"/>).</summary>
     public static Func<IReadOnlyList<string>>? RecentFiles { get; set; }

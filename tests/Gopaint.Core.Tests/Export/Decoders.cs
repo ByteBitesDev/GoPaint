@@ -57,6 +57,106 @@ internal static class Decoders
         return (pixels, w, h, colorType);
     }
 
+    public sealed record ApngFrame(uint[] Pixels, int DelayNum, int DelayDen, int X, int Y, int W, int H);
+
+    /// <summary>
+    /// Decodes an APNG (8-bit RGB/RGBA, dispose none, blend source as <c>ApngWriter</c> writes them) into full
+    /// composed frames; checks CRCs, sequence numbers and that acTL's frame count matches.
+    /// </summary>
+    public static (List<ApngFrame> Frames, int W, int H, int ColorType, int Plays) Apng(byte[] file)
+    {
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, file[..8]);
+        int pos = 8, w = 0, h = 0, colorType = 0, declared = -1, plays = -1, seq = 0;
+        var frames = new List<ApngFrame>();
+        uint[]? canvas = null;
+        (int W, int H, int X, int Y, int Num, int Den)? fctl = null;
+        MemoryStream? data = null;
+        void Flush()
+        {
+            if (fctl is not { } f || data is null) return;
+            int bpp = colorType == 6 ? 4 : 3;
+            var sub = Unfilter(data.ToArray(), f.W, f.H, bpp);
+            for (int y = 0; y < f.H; y++)
+                for (int x = 0; x < f.W; x++) canvas![(f.Y + y) * w + f.X + x] = sub[y * f.W + x];
+            frames.Add(new ApngFrame((uint[])canvas!.Clone(), f.Num, f.Den, f.X, f.Y, f.W, f.H));
+            fctl = null;
+            data = null;
+        }
+        while (pos < file.Length)
+        {
+            int len = BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(pos));
+            string type = System.Text.Encoding.ASCII.GetString(file, pos + 4, 4);
+            var d = file.AsSpan(pos + 8, len);
+            Assert.Equal(Crc(file.AsSpan(pos + 4, len + 4)), BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(pos + 8 + len)));
+            switch (type)
+            {
+                case "IHDR":
+                    w = BinaryPrimitives.ReadInt32BigEndian(d);
+                    h = BinaryPrimitives.ReadInt32BigEndian(d[4..]);
+                    colorType = d[9];
+                    canvas = new uint[w * h];
+                    break;
+                case "acTL":
+                    declared = BinaryPrimitives.ReadInt32BigEndian(d);
+                    plays = BinaryPrimitives.ReadInt32BigEndian(d[4..]);
+                    break;
+                case "fcTL":
+                    Flush();
+                    Assert.Equal(seq++, BinaryPrimitives.ReadInt32BigEndian(d));
+                    Assert.Equal(0, d[24]); // dispose none
+                    Assert.Equal(0, d[25]); // blend source
+                    fctl = (BinaryPrimitives.ReadInt32BigEndian(d[4..]), BinaryPrimitives.ReadInt32BigEndian(d[8..]),
+                        BinaryPrimitives.ReadInt32BigEndian(d[12..]), BinaryPrimitives.ReadInt32BigEndian(d[16..]),
+                        BinaryPrimitives.ReadUInt16BigEndian(d[20..]), BinaryPrimitives.ReadUInt16BigEndian(d[22..]));
+                    Assert.True(fctl.Value.X + fctl.Value.W <= w && fctl.Value.Y + fctl.Value.H <= h);
+                    data = new MemoryStream();
+                    break;
+                case "IDAT":
+                    Assert.Empty(frames); // the default image is the first frame
+                    data!.Write(d);
+                    break;
+                case "fdAT":
+                    Assert.Equal(seq++, BinaryPrimitives.ReadInt32BigEndian(d));
+                    data!.Write(d[4..]);
+                    break;
+                case "IEND":
+                    Flush();
+                    pos = file.Length;
+                    continue;
+            }
+            pos += 12 + len;
+        }
+        Assert.Equal(declared, frames.Count);
+        return (frames, w, h, colorType, plays);
+    }
+
+    private static uint[] Unfilter(byte[] compressed, int w, int h, int bpp)
+    {
+        var raw = new MemoryStream();
+        using (var z = new ZLibStream(new MemoryStream(compressed), CompressionMode.Decompress)) z.CopyTo(raw);
+        var bytes = raw.ToArray();
+        int stride = w * bpp;
+        Assert.Equal(h * (stride + 1), bytes.Length);
+        var prev = new byte[stride];
+        var pixels = new uint[w * h];
+        for (int y = 0; y < h; y++)
+        {
+            int f = bytes[y * (stride + 1)];
+            var cur = bytes.AsSpan(y * (stride + 1) + 1, stride).ToArray();
+            for (int i = 0; i < stride; i++)
+            {
+                int a = i >= bpp ? cur[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
+                int p = a + b - c, pa = Math.Abs(p - a), pb = Math.Abs(p - b), pc = Math.Abs(p - c);
+                int pred = f switch { 0 => 0, 1 => a, 2 => b, 3 => (a + b) >> 1, 4 => pa <= pb && pa <= pc ? a : pb <= pc ? b : c, _ => throw new Exception("bad filter") };
+                cur[i] = (byte)(cur[i] + pred);
+            }
+            for (int x = 0; x < w; x++)
+                pixels[y * w + x] = Rgba.Pack(cur[x * bpp], cur[x * bpp + 1], cur[x * bpp + 2], bpp == 4 ? cur[x * bpp + 3] : (byte)255);
+            prev = cur;
+        }
+        return pixels;
+    }
+
     private static uint Crc(ReadOnlySpan<byte> data)
     {
         uint c = 0xFFFFFFFF;

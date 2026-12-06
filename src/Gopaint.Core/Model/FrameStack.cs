@@ -27,10 +27,19 @@ internal static class FrameStack
     /// <summary>
     /// Bottom-first entries for the top-level layers of <paramref name="doc"/> at <paramref name="frame"/>, groups
     /// resolved recursively. <paramref name="skipVideo"/> treats video layers as hidden (the fill reference).
+    /// <paramref name="overrides"/> shows another grid in place of a cel's own (a transform being previewed).
     /// </summary>
-    public static StackEntry[] Resolve(Document doc, int frame, bool skipVideo = false) => Resolve(doc.Layers, frame, parentShown: true, skipVideo);
+    public static StackEntry[] Resolve(Document doc, int frame, bool skipVideo = false, CelOverrides? overrides = null) =>
+        Resolve(doc.Layers, frame, parentShown: true, skipVideo, overrides);
 
-    private static StackEntry[] Resolve(IReadOnlyList<Layer> layers, int frame, bool parentShown, bool skipVideo)
+    /// <summary>
+    /// <paramref name="group"/> on its own at <paramref name="frame"/>, as if it and the groups it is in were shown
+    /// (its hidden members stay hidden): what the group contributes, for its thumbnail or flattening it.
+    /// </summary>
+    public static StackEntry ResolveGroup(GroupLayer group, int frame) =>
+        new(group, null, group.Opacity, group.BlendMode, group.ClipToBelow, true, Resolve(group.Children, frame, parentShown: true, skipVideo: false, null));
+
+    private static StackEntry[] Resolve(IReadOnlyList<Layer> layers, int frame, bool parentShown, bool skipVideo, CelOverrides? overrides)
     {
         var entries = new StackEntry[layers.Count];
         for (int i = 0; i < entries.Length; i++)
@@ -39,15 +48,18 @@ internal static class FrameStack
             bool shown = parentShown && layer.Visible;
             entries[i] = layer switch
             {
-                GroupLayer g => new StackEntry(g, null, g.Opacity, g.BlendMode, g.ClipToBelow, shown, Resolve(g.Children, frame, shown, skipVideo)),
+                GroupLayer g => new StackEntry(g, null, g.Opacity, g.BlendMode, g.ClipToBelow, shown, Resolve(g.Children, frame, shown, skipVideo, overrides)),
                 VideoLayer v => new StackEntry(v, shown && !skipVideo && v.ClipFrameAt(frame) is { } clipFrame ? v.Clip.GridAt(clipFrame) : null,
                     v.Opacity, v.BlendMode, v.ClipToBelow, shown && !skipVideo, null),
-                RasterLayer r => new StackEntry(r, shown ? r.Track.CelAt(frame)?.Grid : null, r.Opacity, r.BlendMode, r.ClipToBelow, shown, null),
+                RasterLayer r => new StackEntry(r, shown ? GridOf(r.Track.CelAt(frame), overrides) : null, r.Opacity, r.BlendMode, r.ClipToBelow, shown, null),
                 _ => new StackEntry(layer, null, layer.Opacity, layer.BlendMode, layer.ClipToBelow, false, null),
             };
         }
         return entries;
     }
+
+    private static SparseTileGrid? GridOf(RasterCel? cel, CelOverrides? overrides) =>
+        cel is null ? null : overrides is not null && overrides.TryGetValue(cel, out var grid) ? grid : cel.Grid;
 
     /// <summary>
     /// Index of the base that <paramref name="entries"/>[<paramref name="index"/>] is clipped to, or -1 when the

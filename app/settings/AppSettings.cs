@@ -46,6 +46,17 @@ public sealed class ExportPrefs
     public bool Transparent { get; set; }
     /// <summary>Background colour as RRGGBB.</summary>
     public string Background { get; set; } = "FFFFFF";
+    /// <summary>GIF dithering (<see cref="Gopaint.Core.Export.GifDither"/> name).</summary>
+    public string Dither { get; set; } = "None";
+    /// <summary>Video quality and encoder speed (<see cref="Gopaint.Core.Export.VideoQuality"/> / <see cref="Gopaint.Core.Export.EncodeSpeed"/> names).</summary>
+    public string Quality { get; set; } = "High";
+    public string Speed { get; set; } = "Medium";
+    /// <summary>Sprite sheet layout (<see cref="Gopaint.Core.Export.SpriteSheetOptions"/>); columns 0 = auto.</summary>
+    public int SheetColumns { get; set; }
+    public int SheetPadding { get; set; }
+    public bool SheetSkipHolds { get; set; } = true;
+    public bool SheetTrim { get; set; }
+    public bool SheetJson { get; set; } = true;
     public string? Folder { get; set; }
 }
 
@@ -74,6 +85,10 @@ public sealed class AppSettings
     /// <summary>The mode the auto-key toggle switches on to (Blank or Duplicate).</summary>
     [JsonConverter(typeof(JsonStringEnumConverter<Gopaint.Core.Model.AutoKeyMode>))]
     public Gopaint.Core.Model.AutoKeyMode AutoKeyOnMode { get; set; } = Gopaint.Core.Model.AutoKeyMode.Duplicate;
+    /// <summary>Move / Transform act on every drawing of the layers instead of the current frame's.</summary>
+    public bool TransformAllDrawings { get; set; }
+    [JsonConverter(typeof(JsonStringEnumConverter<Gopaint.Core.Imaging.TransformFilter>))]
+    public Gopaint.Core.Imaging.TransformFilter TransformFilter { get; set; } = Gopaint.Core.Imaging.TransformFilter.Bilinear;
 
     public static bool Ephemeral { get; set; }
 

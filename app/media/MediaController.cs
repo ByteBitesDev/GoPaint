@@ -48,6 +48,9 @@ public partial class MediaController : Node
     internal ImportVideoDialog OptionsDialog => _options;
 
     private string? Ffmpeg => FfmpegRunner.Find(_app.Settings.FfmpegPath);
+    private FfmpegSetupDialog _ffmpegSetup = null!;
+    /// <summary>A video waiting for ffmpeg to be set up.</summary>
+    private (string Path, int? StartFrame)? _ffmpegWaiting;
 
     public override void _Ready()
     {
@@ -80,6 +83,16 @@ public partial class MediaController : Node
 
         _error = new AcceptDialog { Title = "Import failed" };
         AddChild(_error);
+
+        _ffmpegSetup = new FfmpegSetupDialog();
+        _ffmpegSetup.Found += found =>
+        {
+            if (_ffmpegWaiting is not var (path, startFrame)) return;
+            _ffmpegWaiting = null;
+            _ffmpegSetup.Hide();
+            _ = PrepareVideoAsync(path, startFrame);
+        };
+        AddChild(_ffmpegSetup);
     }
 
     private FileDialog MakeFileDialog(string title, params string[] filters)
@@ -98,10 +111,14 @@ public partial class MediaController : Node
 
     // ---------------------------------------------------------------- video / image sequence
 
-    /// <summary>Reads what the source is and opens the options dialog for it. Returns false if it can't be imported.</summary>
-    public async Task<bool> PrepareVideoAsync(string path)
+    /// <summary>
+    /// Reads what the source is and opens the options dialog for it, starting at <paramref name="startFrame"/>
+    /// (default: the current frame). Returns false if it can't be imported.
+    /// </summary>
+    public async Task<bool> PrepareVideoAsync(string path, int? startFrame = null)
     {
         if (IsBusy || _app.Document is not { } doc) return false;
+        int start = Math.Max(0, startFrame ?? _app.CurrentFrame);
         string name = System.IO.Path.GetFileName(path);
         if (ImageSequence.Extensions.Contains(System.IO.Path.GetExtension(path).ToLowerInvariant()))
         {
@@ -111,12 +128,16 @@ public partial class MediaController : Node
             _pending = new Source(path, null, files, first.GetWidth(), first.GetHeight());
             string range = files.Count == 1 ? "a single image" : $"{files.Count} images, {System.IO.Path.GetFileName(files[0])} … {System.IO.Path.GetFileName(files[^1])}";
             _options.Open($"Image sequence: {range} ({first.GetWidth()} × {first.GetHeight()}). Each image becomes one drawing-frame of the video layer.",
-                first.GetWidth(), first.GetHeight(), doc.Width, doc.Height, null, false, _app.CurrentFrame);
+                first.GetWidth(), first.GetHeight(), doc.Width, doc.Height, null, false, start);
             return true;
         }
         if (Ffmpeg is not { } ffmpeg)
-            return Fail("Importing video needs ffmpeg. Install it (e.g. winget install Gyan.FFmpeg) or use Locate ffmpeg… in the export dialog.\n\n" +
-                        "Numbered image sequences and WAV / OGG / MP3 sounds import without it.");
+        {
+            _ffmpegWaiting = (path, startFrame);
+            _ffmpegSetup.Open("Importing video needs ffmpeg, a free program that isn't part of Gopaint. Once it is set up, the import goes on.\n\n" +
+                              "Numbered image sequences and WAV / OGG / MP3 sounds import without it.");
+            return false;
+        }
         SetStatus($"Reading {name}…");
         try
         {
@@ -127,7 +148,7 @@ public partial class MediaController : Node
             _options.Open($"{name}: {info.Width} × {info.Height}, {fps}, {info.DurationSeconds:0.0} s{(info.HasAudio ? ", with sound" : "")}. " +
                           $"Frames are taken at the animation's {doc.Fps} fps.",
                 info.Width, info.Height, doc.Width, doc.Height, info.DurationSeconds > 0 ? info.DurationSeconds : null, info.HasAudio,
-                _app.CurrentFrame);
+                start);
             return true;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException)
@@ -185,15 +206,18 @@ public partial class MediaController : Node
 
     // ---------------------------------------------------------------- audio
 
-    /// <summary>Imports a sound at the current frame (lengthening the animation to fit). Returns whether it was added.</summary>
-    public async Task<bool> ImportAudioAsync(string path)
+    /// <summary>
+    /// Imports a sound at <paramref name="startFrame"/> (default: the current frame), lengthening the animation to
+    /// fit. Returns whether it was added.
+    /// </summary>
+    public async Task<bool> ImportAudioAsync(string path, int? startFrame = null)
     {
         if (IsBusy || _app.Document is not { } doc) return false;
         string? ffmpeg = Ffmpeg;
         string name = System.IO.Path.GetFileNameWithoutExtension(path);
         var sound = await RunAsync($"Importing {System.IO.Path.GetFileName(path)}", (_, token) => LoadSound(path, name, ffmpeg, token));
         if (sound is null || !await ReadyFor(doc)) return false;
-        _app.ImportAudio(sound, _app.CurrentFrame, extend: true);
+        _app.ImportAudio(sound, Math.Max(0, startFrame ?? _app.CurrentFrame), extend: true);
         Finish($"Imported {name} ({sound.DurationSeconds:0.0} s)");
         return true;
     }

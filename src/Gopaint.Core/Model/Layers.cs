@@ -113,6 +113,12 @@ public sealed class GroupLayer : Layer
 
     public bool IsPassThrough => BlendMode == BlendMode.PassThrough;
 
+    /// <summary>
+    /// Folded in the layer panel and timeline. View state: saved in the file, but changing it isn't an edit (no undo
+    /// step, doesn't mark the document unsaved).
+    /// </summary>
+    public bool Collapsed { get; set; }
+
     /// <summary>Every layer inside, at any depth, in stack order (bottom first; a group after its members).</summary>
     public IEnumerable<Layer> Descendants
     {
@@ -142,7 +148,8 @@ public sealed class VideoLayer : Layer
         StartFrame = startFrame;
     }
 
-    public Media.VideoClip Clip { get; }
+    /// <summary>Replaced (never mutated) when the canvas is resized, to keep the footage where it was.</summary>
+    public Media.VideoClip Clip { get; internal set; }
     public int StartFrame { get; internal set; }
     /// <summary>First document frame after the clip.</summary>
     public int EndFrame => StartFrame + Clip.Span;

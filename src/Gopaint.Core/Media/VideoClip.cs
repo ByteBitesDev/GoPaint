@@ -36,8 +36,9 @@ public sealed class VideoClip
 
     /// <param name="frames">Encoded frames, all <paramref name="frameWidth"/> × <paramref name="frameHeight"/>.</param>
     /// <param name="canvasWidth">Canvas the clip is placed on (the document's size).</param>
+    /// <param name="placement">Where frames land; null = scaled to fit the canvas and centred.</param>
     public VideoClip(IReadOnlyList<byte[]> frames, int frameWidth, int frameHeight, int canvasWidth, int canvasHeight,
-        int step = 1, double sourceFps = 0)
+        int step = 1, double sourceFps = 0, PixelRect? placement = null)
     {
         if (frames.Count == 0) throw new ArgumentException("A clip needs at least one frame.", nameof(frames));
         if (frameWidth <= 0 || frameHeight <= 0 || canvasWidth <= 0 || canvasHeight <= 0) throw new ArgumentException("Bad size.");
@@ -50,7 +51,8 @@ public sealed class VideoClip
         SourceFps = sourceFps;
         double scale = Math.Min((double)canvasWidth / frameWidth, (double)canvasHeight / frameHeight);
         int w = Math.Max(1, (int)Math.Round(frameWidth * scale)), h = Math.Max(1, (int)Math.Round(frameHeight * scale));
-        Placement = new PixelRect((canvasWidth - w) / 2, (canvasHeight - h) / 2, w, h);
+        FitPlacement = new PixelRect((canvasWidth - w) / 2, (canvasHeight - h) / 2, w, h);
+        Placement = placement is { IsEmpty: false } p ? p : FitPlacement;
     }
 
     /// <summary>Decoder for frames that aren't <see cref="RawFrameCodec"/> (JPEG): set by the App at startup.</summary>
@@ -65,13 +67,20 @@ public sealed class VideoClip
     public int Step { get; }
     /// <summary>Frame rate of the source, for information (frames were resampled to the document's rate on import).</summary>
     public double SourceFps { get; }
-    /// <summary>Where the frames land on the canvas.</summary>
+    /// <summary>Where the frames land on the canvas (may reach outside it after a crop).</summary>
     public PixelRect Placement { get; }
+    /// <summary>The default placement: scaled to fit the canvas, centred.</summary>
+    public PixelRect FitPlacement { get; }
+    public bool IsFitPlacement => Placement == FitPlacement;
     /// <summary>Document frames the clip covers: <see cref="FrameCount"/> × <see cref="Step"/>.</summary>
     public int Span => FrameCount * Step;
 
     /// <summary>The same frames (shared bytes) with an empty cache of its own.</summary>
-    public VideoClip CloneShared() => new(_frames, FrameWidth, FrameHeight, CanvasWidth, CanvasHeight, Step, SourceFps);
+    public VideoClip CloneShared() => new(_frames, FrameWidth, FrameHeight, CanvasWidth, CanvasHeight, Step, SourceFps, Placement);
+
+    /// <summary>The same frames (shared bytes) on a canvas of a new size, landing at <paramref name="placement"/>.</summary>
+    public VideoClip WithCanvas(int canvasWidth, int canvasHeight, PixelRect placement) =>
+        new(_frames, FrameWidth, FrameHeight, canvasWidth, canvasHeight, Step, SourceFps, placement);
 
     /// <summary>Frame <paramref name="index"/> on the canvas (frozen tiles; empty if it can't be decoded).</summary>
     public SparseTileGrid GridAt(int index)

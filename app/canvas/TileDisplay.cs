@@ -45,6 +45,12 @@ public sealed class TileDisplay : IDisposable
         }
     }
 
+    /// <summary>
+    /// Grids shown in place of some cels' own (a transform being previewed); every refresh composites with them.
+    /// Replace the whole object to change it — it is read from worker threads.
+    /// </summary>
+    public CelOverrides? Overrides { get; set; }
+
     /// <summary>Drops all tiles and re-composites every canvas tile of <paramref name="frame"/>.</summary>
     public void Rebuild(Document doc, int frame)
     {
@@ -61,9 +67,12 @@ public sealed class TileDisplay : IDisposable
 
         long t0 = Dev.DevStats.Start();
         if (targets.Count > 1)
-            Parallel.For(0, targets.Count, i => FrameCompositor.CompositeTile(doc, frame, targets[i].Coord, targets[i].Entry.Pixels));
+        {
+            var overrides = Overrides;
+            Parallel.For(0, targets.Count, i => FrameCompositor.CompositeTile(doc, frame, targets[i].Coord, targets[i].Entry.Pixels, overrides: overrides));
+        }
         else if (targets.Count == 1)
-            FrameCompositor.CompositeTile(doc, frame, targets[0].Coord, targets[0].Entry.Pixels);
+            FrameCompositor.CompositeTile(doc, frame, targets[0].Coord, targets[0].Entry.Pixels, overrides: Overrides);
         Dev.DevStats.Stop("tiles.compositeMany", t0);
 
         foreach (var (_, e) in targets) Upload(e);

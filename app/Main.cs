@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
@@ -27,6 +28,7 @@ public partial class Main : Control
     private ExportController _exports = null!;
     private Gopaint.App.Media.MediaController _media = null!;
     private Gopaint.App.Media.AudioPlayback _audio = null!;
+    private DropController _drops = null!;
     private AppState _app = null!;
     private Vector2 _cursorDoc;
 
@@ -53,6 +55,11 @@ public partial class Main : Control
         _media.Changed += UpdateStatus;
         _audio = new Gopaint.App.Media.AudioPlayback { Name = "Audio" };
         AddChild(_audio);
+        _drops = new DropController { Name = "Drops" };
+        _drops.Init(_files, _media, pos => ((Gopaint.App.Timeline.TimelinePanel)_shell.Panels["timeline"]).Grid.FrameAtViewport(pos));
+        AddChild(_drops);
+        _drops.Changed += UpdateStatus;
+        GetWindow().FilesDropped += _drops.OnFilesDropped; // files dragged in from Explorer
         MainMenu.RecentFiles = _files.ExistingRecentFiles;
         MainMenu.OpenRecent = _files.OpenRecent;
         GetTree().AutoAcceptQuit = false; // closing the window asks about unsaved changes first
@@ -90,10 +97,13 @@ public partial class Main : Control
     {
         _app.StateChanged -= UpdateStatus;
         _app.FrameChanged -= UpdateStatus;
+        GetWindow().FilesDropped -= _drops.OnFilesDropped;
     }
 
     public override void _UnhandledKeyInput(InputEvent e)
     {
+        // Enter / Esc / arrows for a pending transform or crop come first (Enter is otherwise Play).
+        if (e is InputEventKey key && _canvas.HandleToolKey(key)) { GetViewport().SetInputAsHandled(); return; }
         if (ActionRegistry.Dispatch(e)) GetViewport().SetInputAsHandled();
     }
 
@@ -120,7 +130,7 @@ public partial class Main : Control
         Add(Shortcuts.FileExportImage, "Export image…", "File", () => _exports.ExportImage(), () => Idle() && !_exports.IsBusy && a.Document is not null, group: "export");
         Add(Shortcuts.FileQuit, "Quit", "File", () => _files.RequestQuit(() => _shell.SaveLayoutNow()), () => true, group: "quit");
 
-        Add(Shortcuts.Undo, "Undo", "Edit", () => a.Undo(), () => Doc() && a.History.CanUndo, echo: true, group: "history");
+        Add(Shortcuts.Undo, "Undo", "Edit", () => a.Undo(), () => Doc() && (a.History.CanUndo || a.PendingEdit is { HasChanges: true }), echo: true, group: "history");
         Add(Shortcuts.Redo, "Redo", "Edit", () => a.Redo(), () => Doc() && a.History.CanRedo, echo: true, group: "history");
         Add(Shortcuts.ColorSwap, "Swap foreground / background", "Edit", a.SwapColors, group: "colour");
 
@@ -128,6 +138,9 @@ public partial class Main : Control
         Add(Shortcuts.ToolEraser, "Eraser", "Tools", () => a.SetTool(ToolKind.Eraser), isChecked: () => a.Tool == ToolKind.Eraser, group: "tools");
         Add(Shortcuts.ToolFill, "Fill", "Tools", () => a.SetTool(ToolKind.Fill), isChecked: () => a.Tool == ToolKind.Fill, group: "tools");
         Add(Shortcuts.ToolEyedropper, "Eyedropper", "Tools", () => a.SetTool(ToolKind.Eyedropper), isChecked: () => a.Tool == ToolKind.Eyedropper, group: "tools");
+        Add(Shortcuts.ToolMove, "Move", "Tools", () => a.SetTool(ToolKind.Move), isChecked: () => a.Tool == ToolKind.Move, group: "transform");
+        Add(Shortcuts.ToolTransform, "Transform", "Tools", () => a.SetTool(ToolKind.Transform), isChecked: () => a.Tool == ToolKind.Transform, group: "transform");
+        Add(Shortcuts.ToolCrop, "Crop", "Tools", () => a.SetTool(ToolKind.Crop), isChecked: () => a.Tool == ToolKind.Crop, group: "transform");
         Add(Shortcuts.BrushSmaller, "Smaller brush", "Tools", () => ResizeBrush(1f / 1.2f), echo: true, group: "size");
         Add(Shortcuts.BrushLarger, "Larger brush", "Tools", () => ResizeBrush(1.2f), echo: true, group: "size");
         Add(Shortcuts.StabilizerCycle, "Cycle stabilizer", "Tools", a.CycleStabilizer, group: "size");
@@ -140,6 +153,11 @@ public partial class Main : Control
         Add(Shortcuts.LayerUngroup, "Ungroup", "Layer", a.UngroupActive, () => Doc() && a.CanUngroup, group: "group");
         Add(Shortcuts.LayerMergeDown, "Merge down", "Layer", a.MergeDown, () => a.CanMergeDown, group: "merge");
         Add(Shortcuts.LayerMergeSelected, "Merge selected layers", "Layer", a.MergeSelected, () => Doc() && a.CanMergeSelected, group: "merge");
+        Add(Shortcuts.LayerFlattenGroup, "Flatten group", "Layer", a.FlattenActiveGroup, () => Doc() && a.CanFlattenGroup, group: "merge");
+        Add(Shortcuts.LayerMirrorH, "Mirror horizontally", "Layer", () => a.TransformSelected(LayerTransform.MirrorHorizontal), group: "transform");
+        Add(Shortcuts.LayerMirrorV, "Mirror vertically", "Layer", () => a.TransformSelected(LayerTransform.MirrorVertical), group: "transform");
+        Add(Shortcuts.LayerRotateCw, "Rotate 90° clockwise", "Layer", () => a.TransformSelected(LayerTransform.RotateClockwise), group: "transform");
+        Add(Shortcuts.LayerRotateCcw, "Rotate 90° counter-clockwise", "Layer", () => a.TransformSelected(LayerTransform.RotateCounterClockwise), group: "transform");
         Add(Shortcuts.LayerToggleVisible, "Show / hide layers", "Layer", a.ToggleSelectedVisible, group: "props");
         Add(Shortcuts.LayerClip, "Clip to layer below", "Layer", a.ToggleActiveClip, isChecked: () => a.ActiveLayer?.ClipToBelow == true, group: "props");
         Add(Shortcuts.LayerAlphaLock, "Alpha lock", "Layer", a.ToggleActiveAlphaLock, isChecked: () => a.ActiveLayer?.AlphaLock == true, group: "props");
@@ -147,6 +165,9 @@ public partial class Main : Control
         Add(Shortcuts.LayerSelectDown, "Select layer below", "Layer", () => a.SelectLayerRelative(-1), echo: true, group: "nav");
         Add(Shortcuts.LayerMoveUp, "Move layer up", "Layer", () => a.MoveActiveLayer(1), echo: true, group: "nav");
         Add(Shortcuts.LayerMoveDown, "Move layer down", "Layer", () => a.MoveActiveLayer(-1), echo: true, group: "nav");
+
+        Add(Shortcuts.ImageCanvasSize, "Canvas size…", "Image", OpenCanvasSize, group: "size");
+        Add(Shortcuts.ImageTrim, "Trim to content", "Image", () => a.TrimToContent(), group: "size");
 
         Add(Shortcuts.PlayToggle, "Play / stop", "Frame", a.TogglePlayback, isChecked: () => a.IsPlaying, group: "play");
         Add(Shortcuts.FramePrev, "Previous frame", "Frame", () => a.StepFrame(-1), echo: true, group: "nav");
@@ -177,6 +198,21 @@ public partial class Main : Control
         ActionRegistry.Add(new AppAction(Shortcuts.ShortcutsDialog, "Shortcuts…", "Window", () => _shortcuts.PopupCentered()));
     }
 
+    private Gopaint.App.Shell.CanvasSizeDialog? _canvasSize;
+
+    private void OpenCanvasSize()
+    {
+        if (_app.Document is not { } doc) return;
+        _app.FinishPending();
+        if (_canvasSize is null)
+        {
+            _canvasSize = new Gopaint.App.Shell.CanvasSizeDialog { Name = "CanvasSize" };
+            AddChild(_canvasSize);
+            _canvasSize.Accepted += rect => _app.ResizeCanvas(rect, "Canvas size");
+        }
+        _canvasSize.Open(doc.Width, doc.Height);
+    }
+
     private void ResizeBrush(float factor) =>
         _app.UpdateCurrentBrush(b => b with { Diameter = Mathf.Clamp(MathF.Round(b.Diameter * factor, 1), 1f, 1000f) });
 
@@ -190,7 +226,10 @@ public partial class Main : Control
         _status.Text = (_files?.BusyText is { } busy ? $" {busy}   |  " : "") +
             (_exports?.BusyText is { } exporting ? $" {exporting}   |  " : "") +
             (_media?.BusyText is { } importing ? $" {importing}   |  " : "") +
-            $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · {layers} · " +
+            (_drops?.Message is { } dropped ? $" {dropped}   |  " : "") +
+            (_app.Tool is ToolKind.Brush or ToolKind.Eraser ? $" {_app.Tool} {brush.Diameter:0.#}px · stabilizer {brush.Stabilizer} · "
+                : _app.PendingEdit is { HasChanges: true } ? $" {_app.Tool} (Enter applies, Esc cancels) · " : $" {_app.Tool} · ") +
+            $"{layers} · " +
             $"frame {_app.CurrentFrame + 1}/{doc?.FrameCount ?? 0}{(_app.IsPlaying ? " ▶" : "")}" +
             (_app.AutoKey != AutoKeyMode.Off ? $" · auto-key {_app.AutoKey}" : "") + $" · {undo}   |   " +
             $"{size} · {_canvas.Zoom * 100f:0.#}% · {Mathf.RadToDeg(_canvas.RotationRadians):0.#}° · " +
@@ -219,14 +258,22 @@ public partial class Main : Control
         if (Array.IndexOf(args, "--demo-dock") >= 0) await DemoDock();
         if (Array.IndexOf(args, "--demo-multi") >= 0) await DemoMulti();
         if (Array.IndexOf(args, "--demo-groups") >= 0) await DemoGroups();
+        if (Array.IndexOf(args, "--demo-flatten") >= 0) DemoFlatten();
         if (Array.IndexOf(args, "--demo-shortcuts") >= 0) await DemoShortcuts();
         if (demoStrokes) await DrawDemoStrokes();
         if (Array.IndexOf(args, "--demo-timeline") >= 0) await DrawDemoTimeline();
         if (Array.IndexOf(args, "--perf-play") >= 0) await RunPerfPlayback();
         if (Array.IndexOf(args, "--demo-fill") >= 0) await DemoFill();
         if (Array.IndexOf(args, "--demo-autokey") >= 0) await DemoAutoKey();
+        if (Array.IndexOf(args, "--demo-move") >= 0) await DemoMove();
+        foreach (var arg in args)
+            if (arg == "--demo-transform" || arg == "--demo-transform=hold") await DemoTransform(arg.EndsWith("=hold"));
+        foreach (var arg in args)
+            if (arg == "--demo-crop" || arg == "--demo-crop=hold") await DemoCrop(arg.EndsWith("=hold"));
         foreach (var arg in args)
             if (arg.StartsWith("--demo-media=")) await DemoMedia(arg["--demo-media=".Length..]);
+        foreach (var arg in args)
+            if (arg.StartsWith("--demo-drop=")) await DemoDrop(arg["--demo-drop=".Length..]);
         // File demos last, so they save / recover whatever the demos above made.
         foreach (var arg in args)
             if (arg.StartsWith("--demo-save=")) await DemoSave(arg["--demo-save=".Length..]);
@@ -238,9 +285,12 @@ public partial class Main : Control
             {
                 _exports.ExportAnimation();
                 if (arg.EndsWith("=mp4")) _exports.Dialog.SelectFormat(Gopaint.Core.Export.ExportFormat.Mp4);
+                if (arg.EndsWith("=gif")) _exports.Dialog.SelectFormat(Gopaint.Core.Export.ExportFormat.Gif);
+                if (arg.EndsWith("=sheet")) _exports.Dialog.SelectFormat(Gopaint.Core.Export.ExportFormat.SpriteSheet);
+                if (arg.EndsWith("=setup")) _exports.ShowFfmpegSetup();
             }
         if (Array.IndexOf(args, "--demo-new") >= 0) await DemoNew();
-        if (Array.IndexOf(args, "--perf") >= 0) await RunPerfStrokes();
+        if (Array.IndexOf(args, "--perf") >= 0 || Array.IndexOf(args, "--perf-group") >= 0) await RunPerfStrokes(Array.IndexOf(args, "--perf-group") >= 0);
         if (Array.IndexOf(args, "--undo") >= 0) _app.Undo();
 
         while (_files.IsBusy) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame); // e.g. a file given on the command line
@@ -384,6 +434,9 @@ public partial class Main : Control
     {
         var doc = _app.Document!;
         var before = Enumerable.Range(0, doc.FrameCount).Select(f => CompositeFrame(doc, f)).ToList();
+        // Fold every group through the panel's path: the fold state must come back from the file.
+        var folded = doc.AllLayers.OfType<Gopaint.Core.Model.GroupLayer>().ToList();
+        foreach (var g in folded) _app.SetCollapsed(g, true);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         bool saved = await _files.SaveToAsync(path);
         double saveMs = sw.Elapsed.TotalMilliseconds;
@@ -395,7 +448,34 @@ public partial class Main : Control
         bool same = !ReferenceEquals(reopened, doc) && reopened.FrameCount == before.Count
             && Enumerable.Range(0, before.Count).All(f => before[f].AsSpan().SequenceEqual(CompositeFrame(reopened, f)));
         GD.Print($"roundtrip: saved {saved} (clean after save {cleanAfterSave}, {new System.IO.FileInfo(path).Length / 1024} KiB, {saveMs:0} ms) · " +
-                 $"opened {opened} ({loadMs:0} ms) · {before.Count} frames identical: {same} · title '{GetWindow().Title}'");
+                 $"opened {opened} ({loadMs:0} ms) · {before.Count} frames identical: {same} · title '{GetWindow().Title}'" +
+                 (folded.Count == 0 ? "" : $" · {folded.Count} folded group(s) still folded {reopened.AllLayers.OfType<Gopaint.Core.Model.GroupLayer>().Count(g => _app.IsCollapsed(g)) == folded.Count}"));
+    }
+
+    /// <summary>
+    /// Flattens the first group through the menu action (after <c>--demo-groups</c>: Group 1 is pass-through with only
+    /// Normal members, so the picture must stay within rounding), then undoes it.
+    /// </summary>
+    private void DemoFlatten()
+    {
+        var doc = _app.Document!;
+        if (doc.AllLayers.OfType<Gopaint.Core.Model.GroupLayer>().FirstOrDefault() is not { } group) { GD.Print("flatten: no group"); return; }
+        var before = CompositeFrame(doc, _app.CurrentFrame);
+        int undo = _app.History.UndoCount;
+        _app.SetActiveLayer(group);
+        bool ran = ActionRegistry.Run(Shortcuts.LayerFlattenGroup);
+        var after = CompositeFrame(doc, _app.CurrentFrame);
+        int maxDiff = 0;
+        for (int i = 0; i < before.Length; i++)
+            for (int sh = 0; sh < 32; sh += 8)
+                maxDiff = Math.Max(maxDiff, Math.Abs((int)((before[i] >> sh) & 0xFF) - (int)((after[i] >> sh) & 0xFF)));
+        string tree = string.Join(",", doc.Layers.Select(l => l.Name + (l is Gopaint.Core.Model.GroupLayer ? "[…]" : "")));
+        bool active = _app.ActiveLayer is Gopaint.Core.Model.RasterLayer { Name: var n } && n == group.Name;
+        int steps = _app.History.UndoCount - undo;
+        _app.Undo();
+        bool restored = doc.Contains(group) && CompositeFrame(doc, _app.CurrentFrame).AsSpan().SequenceEqual(before);
+        _app.Redo();
+        GD.Print($"flatten: ran {ran} → {tree} · flat layer active {active} · max channel diff {maxDiff} · +{steps} undo step ('{_app.History.NextUndoName}') · undo restores group {restored}");
     }
 
     private static uint[] CompositeFrame(Gopaint.Core.Model.Document doc, int frame)
@@ -527,16 +607,124 @@ public partial class Main : Control
         var gif = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Gif, 0, last),
             System.IO.Path.Combine(dir, "anim.gif"), showErrors: false);
         long gifBytes = gif is null ? 0 : new System.IO.FileInfo(gif[0]).Length;
-        string mp4;
-        if (FfmpegRunner.Find(_app.Settings.FfmpegPath) is null) mp4 = "mp4 skipped: ffmpeg not found";
+        var dithered = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Gif, 0, last,
+            Dither: Gopaint.Core.Export.GifDither.Pattern), System.IO.Path.Combine(dir, "anim_dither.gif"), showErrors: false);
+        var apng = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Apng, 0, last, Transparent: true),
+            System.IO.Path.Combine(dir, "anim_apng.png"), showErrors: false);
+        string Size(List<string>? files) => files is null ? "FAILED" : $"{new System.IO.FileInfo(files[0]).Length / 1024} KiB";
+        string videos;
+        if (FfmpegRunner.Find(_app.Settings.FfmpegPath) is null) videos = "mp4 skipped: ffmpeg not found";
         else
         {
-            var video = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.Mp4, 0, last),
-                System.IO.Path.Combine(dir, "anim.mp4"), showErrors: false);
-            mp4 = video is null ? "mp4 FAILED" : $"mp4 {new System.IO.FileInfo(video[0]).Length / 1024} KiB";
+            var parts = new List<string>();
+            foreach (var (format, transparent, name) in new[]
+            {
+                (Gopaint.Core.Export.ExportFormat.Mp4, false, "anim.mp4"),
+                (Gopaint.Core.Export.ExportFormat.WebM, true, "anim.webm"),
+                (Gopaint.Core.Export.ExportFormat.ProRes, true, "anim.mov"),
+                (Gopaint.Core.Export.ExportFormat.WebP, true, "anim.webp"),
+            })
+            {
+                var video = await _exports.RunAsync(new Gopaint.Core.Export.ExportOptions(format, 0, last, Transparent: transparent),
+                    System.IO.Path.Combine(dir, name), showErrors: false);
+                parts.Add($"{format.ToString().ToLowerInvariant()} {Size(video)}");
+            }
+            videos = string.Join(" · ", parts);
         }
         GD.Print($"export: png {seq?.Count ?? 0} frames identical {identical} · frame png {stillImage?.GetWidth()}×{stillImage?.GetHeight()} · " +
-                 $"gif {gifBytes / 1024} KiB · {mp4}");
+                 $"gif {gifBytes / 1024} KiB · dithered gif {Size(dithered)} · apng {Size(apng)} · {videos}");
+        GD.Print(await DemoSpriteSheet(dir, last));
+    }
+
+    /// <summary>
+    /// Exports a padded, trimmed, transparent sprite sheet with JSON, reads it back with Godot's loader and checks every
+    /// frame's cell against <see cref="Gopaint.Core.Export.FrameRenderer"/> (cropped to the JSON offset).
+    /// </summary>
+    private async Task<string> DemoSpriteSheet(string dir, int last)
+    {
+        var doc = _app.Document!;
+        var options = new Gopaint.Core.Export.ExportOptions(Gopaint.Core.Export.ExportFormat.SpriteSheet, 0, last, Scale: 0.5f, Transparent: true,
+            Sheet: new Gopaint.Core.Export.SpriteSheetOptions(Padding: 2, Trim: true));
+        var files = await _exports.RunAsync(options, System.IO.Path.Combine(dir, "sheet.png"), showErrors: false);
+        if (files is not { Count: 2 }) return $"sheet: FAILED ({files?.Count ?? 0} files)";
+        var image = Image.LoadFromFile(files[0]);
+        image.Convert(Image.Format.Rgba8);
+        var bytes = image.GetData();
+        int sw = image.GetWidth();
+        using var json = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(files[1]));
+        var root = json.RootElement;
+        int ox = root.GetProperty("offset").GetProperty("x").GetInt32(), oy = root.GetProperty("offset").GetProperty("y").GetInt32();
+        var renderer = new Gopaint.Core.Export.FrameRenderer(doc, options);
+        int frame = 0, durations = 0;
+        bool same = true;
+        foreach (var run in root.GetProperty("frames").EnumerateArray())
+        {
+            var cell = root.GetProperty("cells")[run.GetProperty("cell").GetInt32()];
+            int cx = cell.GetProperty("x").GetInt32(), cy = cell.GetProperty("y").GetInt32();
+            int cw = cell.GetProperty("w").GetInt32(), ch = cell.GetProperty("h").GetInt32();
+            for (int k = 0; k < run.GetProperty("frames").GetInt32(); k++, frame++)
+            {
+                var expected = renderer.Render(frame, out _);
+                for (int y = 0; y < ch && same; y++)
+                    for (int x = 0; x < cw && same; x++)
+                        same = BitConverter.ToUInt32(bytes, ((cy + y) * sw + cx + x) * 4) == expected[(oy + y) * renderer.Width + ox + x];
+            }
+            durations += run.GetProperty("frames").GetInt32();
+        }
+        return $"sheet: {root.GetProperty("columns").GetInt32()}×{root.GetProperty("rows").GetInt32()} grid · " +
+               $"{root.GetProperty("cells").GetArrayLength()} cells for {last + 1} frames · {sw}×{image.GetHeight()} px · " +
+               $"json runs {root.GetProperty("frames").GetArrayLength()} · durations sum {durations} · cells match frames {same}";
+    }
+
+    /// <summary>
+    /// Drops files through the real <c>files_dropped</c> handler: a PNG + a WAV + an unsupported file with the OS cursor
+    /// over the timeline's frame-5 column (they must start there), then the PNG again over the canvas (current frame).
+    /// </summary>
+    private async Task DemoDrop(string dir)
+    {
+        System.IO.Directory.CreateDirectory(dir);
+        var doc = _app.Document!;
+        if (doc.FrameCount < 8) _app.SetTiming(doc.Fps, 8);
+        string png = System.IO.Path.Combine(dir, "sticker.png"), wav = System.IO.Path.Combine(dir, "tone.wav"), txt = System.IO.Path.Combine(dir, "notes.txt");
+        var img = Image.CreateEmpty(240, 140, false, Image.Format.Rgba8);
+        img.FillRect(new Rect2I(20, 20, 200, 100), new Color(1f, 0.55f, 0.1f));
+        img.SavePng(png);
+        const int rate = 48000;
+        var samples = new float[rate / 2];
+        for (int i = 0; i < samples.Length; i++) samples[i] = 0.4f * MathF.Sin(MathF.Tau * 660f * i / rate);
+        System.IO.File.WriteAllBytes(wav, Gopaint.Core.Media.WavWriter.Write(new Gopaint.Core.Media.Pcm(samples, rate, 1)));
+        System.IO.File.WriteAllText(txt, "not media");
+
+        async Task Drop(Vector2 at, params string[] paths)
+        {
+            Input.WarpMouse(at);
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            int before = _app.History.UndoCount;
+            GetWindow().EmitSignal(Window.SignalName.FilesDropped, paths);
+            int expected = paths.Count(p => !p.EndsWith(".txt"));
+            for (int i = 0; i < 600 && (_media.IsBusy || _app.History.UndoCount < before + expected); i++)
+                await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
+
+        var grid = ((Gopaint.App.Timeline.TimelinePanel)_shell.Panels["timeline"]).Grid;
+        grid.ScrollX = 0;
+        var overFrame5 = grid.GetGlobalRect().Position
+            + new Vector2(Gopaint.App.Timeline.TimelineGrid.NameWidth + 4.5f * Gopaint.App.Timeline.TimelineGrid.CellWidth, Gopaint.App.Timeline.TimelineGrid.RulerHeight + 8);
+        int undoBefore = _app.History.UndoCount;
+        await Drop(overFrame5, png, wav, txt);
+        var layer = _app.ActiveLayer as Gopaint.Core.Model.RasterLayer;
+        bool imageAt5 = layer?.Name == "sticker" && layer.Track.KeyFrames.Contains(4);
+        var sound = doc.AudioClips.LastOrDefault();
+        bool soundAt5 = sound?.Name == "tone" && sound.StartFrame == 4;
+        string message = _drops.Message ?? "";
+        int steps = _app.History.UndoCount - undoBefore;
+
+        _app.SetCurrentFrame(2);
+        await Drop(_canvas.GetGlobalRect().GetCenter(), png);
+        var second = _app.ActiveLayer as Gopaint.Core.Model.RasterLayer;
+        bool canvasAtCurrent = second is not null && !ReferenceEquals(second, layer) && second.Track.KeyFrames.Contains(2);
+        GD.Print($"drop: image layer at frame 5 {imageAt5} · sound at frame 5 {soundAt5} · {steps} undo steps · " +
+                 $"unsupported reported {message.Contains("notes.txt")} · canvas drop at current frame {canvasAtCurrent} · '{message}'");
     }
 
     /// <summary>Multi-select Shapes + Ink (as Ctrl+click would), hide/show them, then merge them with the menu action.</summary>
@@ -646,6 +834,7 @@ public partial class Main : Control
         _app.StopPlayback();
         if (doc.FrameCount < 8) _app.SetTiming(doc.Fps, 8);
         _app.SetCurrentFrame(0);
+        _app.SetTool(ToolKind.Brush); // --demo-fill leaves the fill bucket selected
         _app.AddLayer(); // keyed at frame 1 with an empty drawing that holds to the end
         var layer = _app.ActiveRaster!;
         string Keys() => string.Join(",", layer.Track.KeyFrames.Select(f => f + 1));
@@ -868,9 +1057,27 @@ public partial class Main : Control
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
     }
 
-    /// <summary>Big brush + big eraser strokes with paint-loop timings (the "lag with large brushes" case).</summary>
-    private async Task RunPerfStrokes()
+    /// <summary>
+    /// Big brush + big eraser strokes with paint-loop timings (the "lag with large brushes" case). With
+    /// <paramref name="inGroup"/> (<c>--perf-group</c>) the strokes go on a layer two groups deep: everything above the
+    /// paper in a pass-through group, the active layer in an isolated 80% group inside it (the preview's slowest path).
+    /// </summary>
+    private async Task RunPerfStrokes(bool inGroup)
     {
+        var doc = _app.Document!;
+        var shapes = doc.AllLayers.FirstOrDefault(l => l.Name == "Shapes") ?? doc.Layers[Math.Min(1, doc.Layers.Count - 1)];
+        string setup = "top level";
+        if (inGroup && _app.ActiveLayer is { } target)
+        {
+            _app.SetSelection(doc.Layers.Skip(1).ToList(), target);
+            _app.GroupSelected();
+            _app.SetActiveLayer(target);
+            _app.GroupSelected();
+            if (_app.ActiveLayer is Gopaint.Core.Model.GroupLayer inner)
+                _app.SetLayerProperties(inner, p => p with { BlendMode = Gopaint.Core.Imaging.BlendMode.Normal, Opacity = 0.8f });
+            _app.SetActiveLayer(target);
+            setup = $"in groups, depth {target.Depth}";
+        }
         var origin = _canvas.GetGlobalRect().Position;
         Vector2 Screen(float docX, float docY) => origin + _canvas.ViewTransform * new Vector2(docX, docY);
 
@@ -898,7 +1105,6 @@ public partial class Main : Control
         _app.SetTool(ToolKind.Brush);
 
         // Layer edits: appearance changes re-composite the layer's tiles, structural ones the whole canvas.
-        var shapes = _app.Document!.Layers[1];
         for (int i = 0; i < 4; i++)
         {
             _app.SetLayerProperties(shapes, p => p with { Opacity = 0.2f + i * 0.2f });
@@ -907,7 +1113,7 @@ public partial class Main : Control
 
         GetTree().ProcessFrame -= OnFrame;
         Dev.DevStats.Enabled = false;
-        GD.Print($"perf ({size}px brush + {size}px eraser, 4 samples/frame, first strokes of the session):\n" + Dev.DevStats.Report());
+        GD.Print($"perf ({size}px brush + {size}px eraser, 4 samples/frame, first strokes of the session, {setup}):\n" + Dev.DevStats.Report());
     }
 
     private async Task Stroke(Func<float, Vector2> path, Func<float, float> pressure, int steps = 120, int perFrame = 4)

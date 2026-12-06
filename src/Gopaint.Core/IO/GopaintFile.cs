@@ -68,6 +68,8 @@ public static class GopaintFile
         public double SourceFps { get; set; }
         public int FrameWidth { get; set; }
         public int FrameHeight { get; set; }
+        /// <summary>[x, y, width, height] on the canvas; absent = fit and centre (format 3+).</summary>
+        public int[]? Placement { get; set; }
         public List<int> Frames { get; set; } = new();
     }
 
@@ -103,6 +105,8 @@ public static class GopaintFile
         public List<CelDto>? Cels { get; set; }
         public List<KeyDto>? Keys { get; set; }
         public List<LayerDto>? Children { get; set; }
+        /// <summary>A group folded in the layer panel / timeline (absent = unfolded; older versions ignore it).</summary>
+        public bool? Collapsed { get; set; }
         public VideoDto? Video { get; set; }
     }
 
@@ -219,9 +223,11 @@ public static class GopaintFile
         }).ToList(),
         Keys = l.Children is not null || l.Video is not null ? null : l.Keys.Select(k => new KeyDto { Frame = k.Key, Cel = k.Value?.Value }).ToList(),
         Children = l.Children?.Select(c => ToDto(c, tileRef, mediaRef)).ToList(),
+        Collapsed = l.Collapsed ? true : null,
         Video = l.Video is not { } v ? null : new VideoDto
         {
             Start = l.VideoStart, Step = v.Step, SourceFps = v.SourceFps, FrameWidth = v.FrameWidth, FrameHeight = v.FrameHeight,
+            Placement = v.IsFitPlacement ? null : new[] { v.Placement.X, v.Placement.Y, v.Placement.Width, v.Placement.Height },
             Frames = v.Frames.Select(mediaRef).ToList(),
         },
     };
@@ -401,7 +407,7 @@ public static class GopaintFile
                 break;
             case "group":
                 if (depth >= MaxGroupDepth) throw new GopaintFormatException("Groups are nested too deeply.");
-                var group = new GroupLayer(new LayerId(dto.Id), dto.Name);
+                var group = new GroupLayer(new LayerId(dto.Id), dto.Name) { Collapsed = dto.Collapsed == true };
                 group.Apply(properties);
                 doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, group);
                 foreach (var child in dto.Children ?? new List<LayerDto>()) AddLayer(doc, group, child, tiles, blob, layerIds, celIds, depth + 1);
@@ -409,7 +415,8 @@ public static class GopaintFile
             case "video":
                 var v = dto.Video ?? throw new GopaintFormatException($"Video layer '{dto.Name}' has no clip.");
                 if (v.Frames.Count == 0) throw new GopaintFormatException($"Video layer '{dto.Name}' has no frames.");
-                var clip = new Media.VideoClip(v.Frames.Select(blob).ToList(), v.FrameWidth, v.FrameHeight, doc.Width, doc.Height, v.Step, v.SourceFps);
+                PixelRect? placement = v.Placement is { Length: 4 } pl && pl[2] > 0 && pl[3] > 0 ? new PixelRect(pl[0], pl[1], pl[2], pl[3]) : null;
+                var clip = new Media.VideoClip(v.Frames.Select(blob).ToList(), v.FrameWidth, v.FrameHeight, doc.Width, doc.Height, v.Step, v.SourceFps, placement);
                 var video = new VideoLayer(new LayerId(dto.Id), dto.Name, clip, Math.Max(0, v.Start));
                 video.Apply(properties);
                 doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, video);

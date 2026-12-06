@@ -78,6 +78,98 @@ public sealed class SparseTileGrid
         foreach (var c in empty) _tiles.Remove(c);
     }
 
+    /// <summary>Tight bounds of the non-transparent pixels (empty if none). Scans every tile: O(pixels).</summary>
+    public PixelRect ContentBounds()
+    {
+        var r = default(PixelRect);
+        foreach (var (c, t) in _tiles)
+        {
+            var px = t.Pixels;
+            int minX = Tile.Size, minY = Tile.Size, maxX = -1, maxY = -1;
+            for (int y = 0; y < Tile.Size; y++)
+            {
+                var row = px.Slice(y * Tile.Size, Tile.Size);
+                int first = row.IndexOfAnyExcept(0u);
+                if (first < 0) continue;
+                int last = row.LastIndexOfAnyExcept(0u);
+                if (minY == Tile.Size) minY = y;
+                maxY = y;
+                if (first < minX) minX = first;
+                if (last > maxX) maxX = last;
+            }
+            if (maxY < 0) continue;
+            r = r.Union(PixelRect.FromEdges(c.X * Tile.Size + minX, c.Y * Tile.Size + minY, c.X * Tile.Size + maxX + 1, c.Y * Tile.Size + maxY + 1));
+        }
+        return r;
+    }
+
+    /// <summary>Every tile, frozen, by coordinate (an undo snapshot of the whole grid).</summary>
+    internal Dictionary<TileCoord, Tile> CaptureAll()
+    {
+        var all = new Dictionary<TileCoord, Tile>(_tiles.Count);
+        foreach (var (c, t) in _tiles) all[c] = t.Freeze();
+        return all;
+    }
+
+    /// <summary>Replaces the whole tile set (tiles are frozen), keeping this grid object.</summary>
+    internal void ReplaceAll(IReadOnlyDictionary<TileCoord, Tile> tiles)
+    {
+        _tiles.Clear();
+        foreach (var (c, t) in tiles) _tiles[c] = t.Freeze();
+    }
+
+    /// <summary>
+    /// The tiles of this grid moved by (<paramref name="dx"/>, <paramref name="dy"/>) whole pixels and cut to
+    /// <paramref name="clip"/> (pixels outside it are dropped). Tiles that stay whole on a tile boundary are shared;
+    /// <paramref name="newBytes"/> counts the ones that had to be copied.
+    /// </summary>
+    internal Dictionary<TileCoord, Tile> Shifted(int dx, int dy, PixelRect clip, out long newBytes)
+    {
+        newBytes = 0;
+        var result = new Dictionary<TileCoord, Tile>();
+        if (_tiles.Count == 0 || clip.IsEmpty) return result;
+        var moved = TileBounds;
+        var target = new PixelRect(moved.X + dx, moved.Y + dy, moved.Width, moved.Height).Intersect(clip);
+        bool aligned = dx % Tile.Size == 0 && dy % Tile.Size == 0;
+        foreach (var coord in target.CoveredTiles())
+        {
+            var bounds = coord.PixelBounds;
+            var region = bounds.Intersect(clip);
+            if (aligned && region == bounds)
+            {
+                if (_tiles.TryGetValue(new TileCoord(coord.X - dx / Tile.Size, coord.Y - dy / Tile.Size), out var same))
+                    result[coord] = same.Freeze();
+                continue;
+            }
+            Tile? tile = null;
+            for (int y = region.Y; y < region.Bottom; y++)
+            {
+                int sy = y - dy;
+                int x = region.X;
+                while (x < region.Right)
+                {
+                    int sx = x - dx;
+                    var sc = TileCoord.FromPixel(sx, sy);
+                    int run = Math.Min(region.Right - x, (sc.X + 1) * Tile.Size - sx);
+                    if (_tiles.TryGetValue(sc, out var st))
+                    {
+                        var from = st.Pixels.Slice((sy - sc.Y * Tile.Size) * Tile.Size + (sx - sc.X * Tile.Size), run);
+                        if (from.IndexOfAnyExcept(0u) >= 0)
+                        {
+                            tile ??= new Tile();
+                            from.CopyTo(tile.WritablePixels.Slice((y - bounds.Y) * Tile.Size + (x - bounds.X), run));
+                        }
+                    }
+                    x += run;
+                }
+            }
+            if (tile is null) continue;
+            result[coord] = tile.Freeze();
+            newBytes += Tile.PixelCount * 4L;
+        }
+        return result;
+    }
+
     /// <summary>Cheap copy: shares every tile (freezing them) instead of copying pixels.</summary>
     public SparseTileGrid Clone()
     {

@@ -14,10 +14,12 @@ public sealed class DocumentSnapshot
 
     /// <summary>
     /// A layer; <see cref="Children"/> holds a group's members (bottom first) and is null otherwise; <see cref="Video"/>
-    /// is a video layer's clip (immutable frames, shared) and <see cref="VideoStart"/> its start frame.
+    /// is a video layer's clip (immutable frames, shared) and <see cref="VideoStart"/> its start frame;
+    /// <see cref="Collapsed"/> is a group's fold state.
     /// </summary>
     internal sealed record LayerSnap(int Id, string Kind, LayerProperties Properties, CelSnap[] Cels,
-        KeyValuePair<int, CelId?>[] Keys, LayerSnap[]? Children, Media.VideoClip? Video = null, int VideoStart = 0);
+        KeyValuePair<int, CelId?>[] Keys, LayerSnap[]? Children, Media.VideoClip? Video = null, int VideoStart = 0,
+        bool Collapsed = false);
 
     private DocumentSnapshot() { }
 
@@ -81,7 +83,7 @@ public sealed class DocumentSnapshot
         }
         if (snap.Children is { } children)
         {
-            var group = new GroupLayer(new LayerId(snap.Id), snap.Properties.Name);
+            var group = new GroupLayer(new LayerId(snap.Id), snap.Properties.Name) { Collapsed = snap.Collapsed };
             group.Apply(snap.Properties);
             doc.InsertLayer(parent, doc.ChildrenOf(parent).Count, group);
             foreach (var c in children) Restore(doc, group, c);
@@ -108,7 +110,7 @@ public sealed class DocumentSnapshot
         VideoLayer v => new LayerSnap(v.Id.Value, "video", v.Properties, Array.Empty<CelSnap>(),
             Array.Empty<KeyValuePair<int, CelId?>>(), null, v.Clip, v.StartFrame),
         GroupLayer g => new LayerSnap(g.Id.Value, "group", g.Properties, Array.Empty<CelSnap>(),
-            Array.Empty<KeyValuePair<int, CelId?>>(), g.Children.Select(CaptureLayer).ToArray()),
+            Array.Empty<KeyValuePair<int, CelId?>>(), g.Children.Select(CaptureLayer).ToArray(), Collapsed: g.Collapsed),
         _ => throw new NotSupportedException($"Layer kind {layer.GetType().Name} can't be saved yet."),
     };
 

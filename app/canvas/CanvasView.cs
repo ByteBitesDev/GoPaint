@@ -13,7 +13,7 @@ namespace Gopaint.App.Canvas;
 /// the current tool (brush / eraser stroke, fill click, eyedropper drag; holding Alt picks with any tool);
 /// navigation uses held actions (Space = pan, R = rotate), middle-drag, wheel and gestures.
 /// </summary>
-public partial class CanvasView : Control
+public partial class CanvasView : Control, IPreviewHost
 {
     [Signal] public delegate void ViewChangedEventHandler();
     [Signal] public delegate void CursorMovedEventHandler(Vector2 documentPosition);
@@ -28,6 +28,9 @@ public partial class CanvasView : Control
 
     private AppState _app = null!;
     private BrushTool _brushTool = null!;
+    private MoveTool _moveTool = null!;
+    private TransformTool _transformTool = null!;
+    private CropTool _cropTool = null!;
 
     private Rid _root;       // carries the view transform
     private Rid _checker;    // transparency checkerboard (draw index 0 under _root)
@@ -45,7 +48,7 @@ public partial class CanvasView : Control
     private Vector2 _origin; // control-local position of document pixel (0,0)
     private bool _userMovedView;
 
-    private enum Drag { None, Pan, Rotate, Paint, Fill, Pick }
+    private enum Drag { None, Pan, Rotate, Paint, Fill, Pick, Move, Transform, Crop }
     private Drag _drag;
     private Vector2 _lastMouse;
     private Vector2? _hoverLocal;
@@ -63,6 +66,13 @@ public partial class CanvasView : Control
     {
         _app = AppState.Instance;
         _brushTool = new BrushTool(_app);
+        _moveTool = new MoveTool(_app, this);
+        _transformTool = new TransformTool(_app, this);
+        _cropTool = new CropTool(_app);
+        _transformTool.Changed += OnToolSessionChanged;
+        _cropTool.Changed += OnToolSessionChanged;
+        _app.TransformSession = _transformTool;
+        _app.CropSession = _cropTool;
 
         ClipContents = true;
         FocusMode = FocusModeEnum.All;
@@ -114,6 +124,7 @@ public partial class CanvasView : Control
             _document.TilesChanged -= OnTilesChanged;
             _document.LayersChanged -= OnLayersChanged;
             _document.TimelineChanged -= OnTimelineChanged;
+            _document.CanvasResized -= OnCanvasResized;
         }
         _tiles?.Dispose();
         _tiles = null;
@@ -131,20 +142,79 @@ public partial class CanvasView : Control
             _document.TilesChanged -= OnTilesChanged;
             _document.LayersChanged -= OnLayersChanged;
             _document.TimelineChanged -= OnTimelineChanged;
+            _document.CanvasResized -= OnCanvasResized;
         }
         _document = _app.Document;
         if (_document is null) return;
         _document.TilesChanged += OnTilesChanged;
         _document.LayersChanged += OnLayersChanged;
         _document.TimelineChanged += OnTimelineChanged;
+        _document.CanvasResized += OnCanvasResized;
 
+        _tiles!.Overrides = null;
+        ShowWholeCanvas();
+        _userMovedView = false;
+        FitToView();
+    }
+
+    /// <summary>Checkerboard sized to the canvas, every tile re-composited, exposures and onion re-captured.</summary>
+    private void ShowWholeCanvas()
+    {
+        if (_document is null) return;
         RenderingServer.CanvasItemClear(_checker);
         RenderingServer.CanvasItemAddRect(_checker, new Rect2(0, 0, _document.Width, _document.Height), Colors.White);
         _tiles!.Rebuild(_document, _app.CurrentFrame);
         _shown = ExposureSnapshot.Capture(_document, _app.CurrentFrame);
         RefreshOnion();
-        _userMovedView = false;
-        FitToView();
+    }
+
+    /// <summary>
+    /// Crop / canvas size / undo of either: the tiles' canvas clipping changed, so rebuild them all, and shift the view
+    /// so the picture stays where it was on screen.
+    /// </summary>
+    private void OnCanvasResized(CanvasResizedEventArgs e)
+    {
+        var linear = new Transform2D(_rotation, new Vector2(_zoom, _zoom), 0f, Vector2.Zero);
+        _origin -= linear * new Vector2(e.OffsetX, e.OffsetY);
+        ShowWholeCanvas();
+        ApplyView();
+    }
+
+    /// <summary><see cref="IPreviewHost"/>: shows a transform preview (or the real cels again).</summary>
+    public void ShowOverrides(CelOverrides? overrides, IEnumerable<TileCoord> dirty)
+    {
+        if (_tiles is null || _document is null) return;
+        _tiles.Overrides = overrides;
+        _tiles.RefreshMany(_document, _app.CurrentFrame, dirty);
+    }
+
+    private void OnToolSessionChanged()
+    {
+        UpdateOverlay();
+        _app.NotifyToolSession();
+    }
+
+    private bool _syncQueued;
+
+    /// <summary>
+    /// With the Transform tool, keep a box up around the selection: after applying, undoing, or switching frame or
+    /// layer, a new session starts (deferred, so it sees the state after whatever triggered it).
+    /// </summary>
+    private void QueueToolSync()
+    {
+        if (_syncQueued) return;
+        _syncQueued = true;
+        Callable.From(() =>
+        {
+            _syncQueued = false;
+            if (_document is null || _drag != Drag.None) return;
+            if (_app.Tool == ToolKind.Transform)
+            {
+                if (_app.PendingEdit is null) _transformTool.TryStart();
+                else if (_transformTool.IsActive) _transformTool.Retarget();
+            }
+            UpdateOverlay();
+        }).CallDeferred();
     }
 
     /// <summary>Set while committing a stroke whose result is already on screen.</summary>
@@ -182,6 +252,7 @@ public partial class CanvasView : Control
 
     private void OnFrameChanged()
     {
+        QueueToolSync();
         ShowCurrentExposures();
         RefreshOnion();
         PrefetchVideo();
@@ -226,6 +297,7 @@ public partial class CanvasView : Control
 
     private void OnStateChanged()
     {
+        QueueToolSync();
         UpdateOverlay();
         RefreshOnion(); // active layer, onion settings, playback, and every history step (keys, strokes, undo)
     }
@@ -329,6 +401,12 @@ public partial class CanvasView : Control
     {
         if (!_overlay.IsValid) return;
         RenderingServer.CanvasItemClear(_overlay);
+        switch (_app.Tool)
+        {
+            case ToolKind.Transform: _transformTool.DrawOverlay(_overlay, ViewTransform); return;
+            case ToolKind.Crop: _cropTool.DrawOverlay(_overlay, ViewTransform); return;
+            case ToolKind.Move: _moveTool.DrawOverlay(_overlay, ViewTransform); return;
+        }
         if (_hoverLocal is not { } p || _drag is Drag.Pan or Drag.Rotate or Drag.Pick) return;
         if (_app.Tool is not (ToolKind.Brush or ToolKind.Eraser) || Input.IsActionPressed(Shortcuts.HoldPick)) return;
         float radius = _app.CurrentBrush.Diameter * 0.5f * _zoom;
@@ -356,6 +434,9 @@ public partial class CanvasView : Control
             case InputEventMouseMotion mm:
                 HandleMouseMotion(mm);
                 break;
+            case InputEventKey key when HandleToolKey(key):
+                AcceptEvent();
+                break;
             case InputEventMagnifyGesture mg:
                 ZoomAt(mg.Position, _zoom * mg.Factor);
                 AcceptEvent();
@@ -379,6 +460,14 @@ public partial class CanvasView : Control
                 ZoomAt(mb.Position, _zoom / Mathf.Pow(WheelZoomStep, Math.Max(mb.Factor, 1f)));
                 AcceptEvent();
                 return;
+        }
+
+        if (mb.Pressed && mb.DoubleClick && mb.ButtonIndex == MouseButton.Left && _drag == Drag.None
+            && _app.Tool is ToolKind.Transform or ToolKind.Crop && _app.PendingEdit is not null)
+        {
+            _app.FinishPending(apply: true); // double-click applies, as in Krita
+            AcceptEvent();
+            return;
         }
 
         if (mb.Pressed && _drag == Drag.None)
@@ -405,6 +494,10 @@ public partial class CanvasView : Control
                 not MouseButton.Left => held,
                 MouseButton.Left when Input.IsActionPressed(Shortcuts.HoldRotate) => Drag.Rotate,
                 MouseButton.Left when Input.IsActionPressed(Shortcuts.HoldPan) => Drag.Pan,
+                // Alt belongs to the transform tools (scale from the centre) rather than the eyedropper.
+                MouseButton.Left when _app.Tool == ToolKind.Move => Drag.Move,
+                MouseButton.Left when _app.Tool == ToolKind.Transform => Drag.Transform,
+                MouseButton.Left when _app.Tool == ToolKind.Crop => Drag.Crop,
                 MouseButton.Left when Input.IsActionPressed(Shortcuts.HoldPick) || _app.Tool == ToolKind.Eyedropper => Drag.Pick,
                 MouseButton.Left when _app.Tool == ToolKind.Fill => Drag.Fill,
                 _ => Drag.Paint,
@@ -412,6 +505,14 @@ public partial class CanvasView : Control
             var docPos = DocumentPositionAt(mb.Position);
             if (mode == Drag.Pick) _app.PickColor(Mathf.FloorToInt(docPos.X), Mathf.FloorToInt(docPos.Y));
             if (mode == Drag.Fill) _app.FillAt(Mathf.FloorToInt(docPos.X), Mathf.FloorToInt(docPos.Y)); // the button is held until release
+            if (mode == Drag.Move && !_moveTool.Begin(docPos)) mode = Drag.None;
+            if (mode == Drag.Transform && !_transformTool.BeginDrag(mb.Position, ViewTransform, docPos)) mode = Drag.None;
+            if (mode == Drag.Crop) _cropTool.BeginDrag(mb.Position, ViewTransform, docPos);
+            if (mode is Drag.Move or Drag.Transform or Drag.Crop)
+            {
+                _lowProcessorBeforeStroke = OS.LowProcessorUsageMode;
+                OS.LowProcessorUsageMode = false; // previews arrive from a worker: keep frames coming
+            }
             if (mode == Drag.Paint)
             {
                 if (!_brushTool.Begin(DocumentPositionAt(mb.Position), _lastPenInverted)) mode = Drag.None;
@@ -467,6 +568,13 @@ public partial class CanvasView : Control
             Dev.DevStats.Stop("penUp.commit", t);
             OS.LowProcessorUsageMode = _lowProcessorBeforeStroke;
         }
+        else if (_drag is Drag.Move or Drag.Transform or Drag.Crop)
+        {
+            if (_drag == Drag.Move) _moveTool.End();
+            else if (_drag == Drag.Transform) _transformTool.EndDrag();
+            else _cropTool.EndDrag();
+            OS.LowProcessorUsageMode = _lowProcessorBeforeStroke;
+        }
         _drag = Drag.None;
         UpdateOverlay();
     }
@@ -492,6 +600,18 @@ public partial class CanvasView : Control
             case Drag.Pick:
                 _app.PickColor(Mathf.FloorToInt(docPos.X), Mathf.FloorToInt(docPos.Y));
                 break;
+            case Drag.Move:
+                _moveTool.DragTo(docPos, Input.IsKeyPressed(Key.Shift));
+                break;
+            case Drag.Transform:
+                _transformTool.DragTo(docPos, Input.IsKeyPressed(Key.Shift), Input.IsKeyPressed(Key.Ctrl), Input.IsKeyPressed(Key.Alt));
+                break;
+            case Drag.Crop:
+                _cropTool.DragTo(docPos, Input.IsKeyPressed(Key.Shift));
+                break;
+            case Drag.None:
+                UpdateToolCursor(mm.Position);
+                break;
             case Drag.Pan:
                 PanBy(mm.Position - _lastMouse);
                 break;
@@ -510,6 +630,45 @@ public partial class CanvasView : Control
     {
         // Losing focus mid-stroke (alt-tab, dialog) must still commit the stroke.
         if (what == NotificationFocusExit && _drag != Drag.None) EndDrag();
+    }
+
+    /// <summary>Hover cursor for the transform tools: what dragging here would do.</summary>
+    private void UpdateToolCursor(Vector2 local)
+    {
+        var shape = _app.Tool switch
+        {
+            ToolKind.Transform when _transformTool.IsActive => _transformTool.CursorFor(_transformTool.HitTest(local, ViewTransform), ViewTransform),
+            ToolKind.Crop => _cropTool.CursorFor(_cropTool.HitTest(local, ViewTransform)),
+            ToolKind.Move => CursorShape.Move,
+            _ => CursorShape.Cross,
+        };
+        if (MouseDefaultCursorShape != shape) MouseDefaultCursorShape = shape;
+    }
+
+    /// <summary>
+    /// Keys the canvas tools own: Enter applies and Esc cancels a pending transform / crop; arrows nudge with Move and
+    /// Transform (Shift: 10 px). Called from <see cref="_GuiInput"/> and, when the canvas lacks focus, from Main
+    /// before the action shortcuts. Returns whether the key was used.
+    /// </summary>
+    public bool HandleToolKey(InputEventKey key)
+    {
+        if (!key.Pressed || _drag != Drag.None) return false;
+        var code = key.Keycode;
+        if (_app.PendingEdit is not null && !key.CtrlPressed && !key.AltPressed)
+        {
+            if (code is Key.Enter or Key.KpEnter) { _app.FinishPending(apply: true); return true; }
+            if (code == Key.Escape) { _app.FinishPending(apply: false); return true; }
+        }
+        if (_app.Tool is not (ToolKind.Move or ToolKind.Transform) || key.CtrlPressed || key.AltPressed) return false;
+        int step = key.ShiftPressed ? 10 : 1;
+        (int dx, int dy) = code switch
+        {
+            Key.Left => (-step, 0), Key.Right => (step, 0), Key.Up => (0, -step), Key.Down => (0, step), _ => (0, 0),
+        };
+        if (dx == 0 && dy == 0) return false;
+        if (_app.Tool == ToolKind.Move) _moveTool.Nudge(dx, dy);
+        else if (_transformTool.TryStart()) _transformTool.Nudge(dx, dy);
+        return true;
     }
 
     // ---------------------------------------------------------------- view commands (bound in ActionRegistry)

@@ -25,6 +25,12 @@ public sealed record LayersChangedEventArgs(Layer Layer, LayerChangeKind Kind);
 /// </summary>
 public sealed record TimelineChangedEventArgs(Layer? Layer);
 
+/// <summary>
+/// The canvas became <paramref name="Width"/> × <paramref name="Height"/>; content moved by (<paramref name="OffsetX"/>,
+/// <paramref name="OffsetY"/>) — old pixel (x, y) is now at (x + OffsetX, y + OffsetY).
+/// </summary>
+public sealed record CanvasResizedEventArgs(int Width, int Height, int OffsetX, int OffsetY);
+
 /// <summary>An audio clip was added, removed or retimed / re-mixed.</summary>
 public sealed record AudioChangedEventArgs(Media.AudioClip Clip);
 
@@ -52,8 +58,8 @@ public sealed class Document
         FrameCount = frameCount;
     }
 
-    public int Width { get; }
-    public int Height { get; }
+    public int Width { get; internal set; }
+    public int Height { get; internal set; }
     public int Fps { get; internal set; }
     public int FrameCount { get; internal set; }
 
@@ -79,6 +85,11 @@ public sealed class Document
 
     /// <summary>Raised after keys, frame rate or length change (command, undo, redo).</summary>
     public event Action<TimelineChangedEventArgs>? TimelineChanged;
+
+    /// <summary>Raised after the canvas size changes (crop, canvas size, undo, redo): every pixel may have moved.</summary>
+    public event Action<CanvasResizedEventArgs>? CanvasResized;
+
+    internal void RaiseCanvasResized(CanvasResizedEventArgs e) => CanvasResized?.Invoke(e);
 
     /// <summary>Finds a layer anywhere in the tree.</summary>
     public Layer? FindLayer(LayerId id)
