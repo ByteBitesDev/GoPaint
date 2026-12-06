@@ -1,9 +1,30 @@
 # Godot 4+ specific ignores
 .godot/
+.nomedia
 /android/
+
+# Godot-specific ignores
+.import/
+export.cfg
+export_credentials.cfg
+*.tmp
+
+# Imported translations (automatically generated from CSV files)
+*.translation
+
+# Mono / .NET
+~*.dll
+.mono/
+data_*/
+mono_crash.*.json
 bin/
 obj/
 *.user
+
+# Export outputs
+*.exe
+# Uncomment if your project does not version PCK files as runtime dependencies.
+# *.pck
 
 # Local agent instructions
 CLAUDE.md
